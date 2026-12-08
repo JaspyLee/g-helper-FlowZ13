@@ -51,6 +51,7 @@ pub struct Controller {
     pub last_pm_table: Arc<Mutex<Option<PowerLimitsReading>>>,
     pub overdrive_supported: bool,
     pub is_admin: bool,
+    pub run_at_startup: Arc<AtomicBool>,
     pub dualsense_connected: Arc<AtomicBool>,
     pub controller_roster: Arc<Mutex<ControllerRoster>>,
     pub controller_feedback: Arc<Mutex<String>>,
@@ -112,6 +113,7 @@ impl Controller {
             last_pm_table: Arc::new(Mutex::new(None)),
             overdrive_supported,
             is_admin,
+            run_at_startup: Arc::new(AtomicBool::new(false)),
             dualsense_connected: Arc::new(AtomicBool::new(false)),
             controller_roster: Arc::new(Mutex::new(ControllerRoster::default())),
             controller_feedback: Arc::new(Mutex::new(String::new())),
@@ -151,6 +153,16 @@ impl Controller {
         }
         self.acpi.set_fn_lock(cfg.fn_lock);
         self.acpi.set_status_led(cfg.status_led);
+
+        // Probe & sync Windows startup registration asynchronously so app launch stays instant
+        let startup_flag = Arc::clone(&self.run_at_startup);
+        std::thread::Builder::new()
+            .name("startup-sync".into())
+            .spawn(move || {
+                let enabled = services::sync_startup_if_enabled();
+                startup_flag.store(enabled, Ordering::Relaxed);
+            })
+            .ok();
     }
 
     fn start_background_tasks(self: &Arc<Self>) {
@@ -1062,6 +1074,26 @@ impl Controller {
 
     pub fn refresh_services(&self) {
         *self.services_cache.lock() = services::query_asus_services(true);
+    }
+
+    pub fn set_run_at_startup_async(self: &Arc<Self>, enable: bool) {
+        self.run_at_startup.store(enable, Ordering::Relaxed);
+        let ctrl = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("startup-toggle".into())
+            .spawn(move || match services::set_run_at_startup(enable) {
+                Ok(msg) => {
+                    ctrl.run_at_startup
+                        .store(services::is_run_at_startup_enabled(), Ordering::Relaxed);
+                    ctrl.send_toast(msg);
+                }
+                Err(e) => {
+                    ctrl.run_at_startup
+                        .store(services::is_run_at_startup_enabled(), Ordering::Relaxed);
+                    ctrl.send_toast(e);
+                }
+            })
+            .ok();
     }
 
     pub fn refresh_updates_async(self: &Arc<Self>, force: bool) {

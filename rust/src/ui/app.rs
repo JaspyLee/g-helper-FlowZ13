@@ -1000,6 +1000,14 @@ impl GHelperApp {
                 {
                     dirty = true;
                 }
+                let mut run_startup = self.ctrl.run_at_startup.load(Ordering::Relaxed);
+                if ui
+                    .checkbox(&mut run_startup, "Run at Startup")
+                    .on_hover_text("Starts G-Helper automatically when you sign into Windows (uses a UAC-free elevated Task Scheduler logon task when run as Admin, or Windows Startup otherwise).")
+                    .changed()
+                {
+                    self.ctrl.set_run_at_startup_async(run_startup);
+                }
             });
         });
 
@@ -1906,7 +1914,14 @@ impl eframe::App for GHelperApp {
                     if let Some((ref msg, _)) = self.toast {
                         ui.colored_label(ROG_AMBER, RichText::new(msg).small().strong());
                     } else {
-                        ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
+                        let mut run_startup = self.ctrl.run_at_startup.load(Ordering::Relaxed);
+                        if ui
+                            .checkbox(&mut run_startup, "Run at Startup")
+                            .on_hover_text("Launch G-Helper automatically when signing into Windows.")
+                            .changed()
+                        {
+                            self.ctrl.set_run_at_startup_async(run_startup);
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
