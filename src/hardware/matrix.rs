@@ -29,7 +29,12 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING,
-    ERROR_SHARING_VIOLATION, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_SHARING_VIOLATION, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -40,6 +45,10 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 pub const PID_ROG_RYUO_III: u16 = 0x1A51;
@@ -1223,6 +1232,11 @@ impl MatrixRenderer {
             MatrixMode::ScrollingText => Some(self.build_scroll_canvas(&cfg.custom_text, t, p_col)),
             _ => None,
         };
+        let screen_capture = if cfg.mode == MatrixMode::ScreenMirror {
+            capture_circular_region_64(cfg)
+        } else {
+            None
+        };
 
         for r in 0..MATRIX_ROWS {
             for c in 0..MATRIX_COLS {
@@ -1267,6 +1281,10 @@ impl MatrixRenderer {
                         .loaded_media
                         .as_ref()
                         .map_or([0.0; 3], |m| sample_media_bilinear(m, self.media_frame_idx, ux, uy)),
+                    MatrixMode::ScreenMirror => screen_capture.as_ref().map_or([0.0; 3], |buf| {
+                        let raw = sample_rgba_bilinear(buf, 64, 64, ux, uy);
+                        apply_sat_gamma(raw, cfg.screen_saturation, cfg.screen_gamma)
+                    }),
                 };
 
                 grid[r][c] = [
@@ -1437,6 +1455,255 @@ fn sample_starfield(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
     [col[0] * glow + glow * 0.4, col[1] * glow + glow * 0.4, col[2] * glow + glow * 0.4]
 }
 
+// ============================================================================
+// Live GDI Screen Capture & Circular Region Sampler
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ScreenThumbnail {
+    pub width: usize,
+    pub height: usize,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub rgba: Vec<u8>,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClippedBltRects {
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub dst_w: i32,
+    pub dst_h: i32,
+    pub src_x: i32,
+    pub src_y: i32,
+    pub src_w: i32,
+    pub src_h: i32,
+}
+
+pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+    (vx, vy, vw, vh)
+}
+
+/// Computes clipped source/destination sub-rectangles so out-of-bounds areas stay black
+/// instead of stretching edge pixels.
+pub fn compute_clipped_blt_rects(
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+    bounds: (i32, i32, i32, i32),
+) -> Option<ClippedBltRects> {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return None;
+    }
+    let (bx, by, bw, bh) = bounds;
+    let bx2 = bx.saturating_add(bw);
+    let by2 = by.saturating_add(bh);
+    let sx2 = src_x.saturating_add(src_w);
+    let sy2 = src_y.saturating_add(src_h);
+
+    let cx1 = src_x.max(bx);
+    let cy1 = src_y.max(by);
+    let cx2 = sx2.min(bx2);
+    let cy2 = sy2.min(by2);
+    if cx2 <= cx1 || cy2 <= cy1 {
+        return None;
+    }
+
+    let scale_x = dst_w as f32 / src_w as f32;
+    let scale_y = dst_h as f32 / src_h as f32;
+    let dx1 = ((cx1 - src_x) as f32 * scale_x).round() as i32;
+    let dy1 = ((cy1 - src_y) as f32 * scale_y).round() as i32;
+    let dx2 = ((cx2 - src_x) as f32 * scale_x).round() as i32;
+    let dy2 = ((cy2 - src_y) as f32 * scale_y).round() as i32;
+
+    let dw = (dx2 - dx1).max(1);
+    let dh = (dy2 - dy1).max(1);
+    Some(ClippedBltRects {
+        dst_x: dx1.clamp(0, dst_w - 1),
+        dst_y: dy1.clamp(0, dst_h - 1),
+        dst_w: dw.min(dst_w - dx1.max(0)),
+        dst_h: dh.min(dst_h - dy1.max(0)),
+        src_x: cx1,
+        src_y: cy1,
+        src_w: cx2 - cx1,
+        src_h: cy2 - cy1,
+    })
+}
+
+fn capture_rect_scaled_rgba(
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Option<Vec<u8>> {
+    if dst_w <= 0 || dst_h <= 0 {
+        return None;
+    }
+    let bounds = virtual_screen_bounds();
+    let rects = compute_clipped_blt_rects(src_x, src_y, src_w, src_h, dst_w, dst_h, bounds)?;
+
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, dst_w, dst_h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+        let old = SelectObject(mem_dc, bmp);
+
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+        let _ = StretchBlt(
+            mem_dc,
+            rects.dst_x,
+            rects.dst_y,
+            rects.dst_w,
+            rects.dst_h,
+            screen_dc,
+            rects.src_x,
+            rects.src_y,
+            rects.src_w,
+            rects.src_h,
+            SRCCOPY,
+        );
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: dst_w,
+            biHeight: -dst_h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+
+        let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+        let mut buf = vec![0u8; byte_len];
+        let lines = GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            dst_h as u32,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+
+        if lines == 0 {
+            return None;
+        }
+        // Convert BGRA -> RGBA in place
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Some(buf)
+    }
+}
+
+pub fn capture_circular_region_64(cfg: &MatrixConfig) -> Option<[u8; 64 * 64 * 4]> {
+    let (vx, vy, vw, vh) = virtual_screen_bounds();
+    let cx = vx + (cfg.screen_center_x.clamp(0.0, 1.0) * vw as f32).round() as i32;
+    let cy = vy + (cfg.screen_center_y.clamp(0.0, 1.0) * vh as f32).round() as i32;
+    let r = (cfg.screen_radius_pct.clamp(0.03, 0.50) * vw.min(vh) as f32)
+        .max(16.0)
+        .round() as i32;
+    let vec = capture_rect_scaled_rgba(cx - r, cy - r, r * 2, r * 2, 64, 64)?;
+    let mut out = [0u8; 64 * 64 * 4];
+    if vec.len() == out.len() {
+        out.copy_from_slice(&vec);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn capture_desktop_thumbnail(generation: u64) -> Option<ScreenThumbnail> {
+    let (vx, vy, vw, vh) = virtual_screen_bounds();
+    let dst_w = 320i32;
+    let dst_h = ((320.0 * vh as f32 / vw as f32).round() as i32).clamp(90, 240);
+    let rgba = capture_rect_scaled_rgba(vx, vy, vw, vh, dst_w, dst_h)?;
+    Some(ScreenThumbnail {
+        width: dst_w as usize,
+        height: dst_h as usize,
+        screen_w: vw,
+        screen_h: vh,
+        rgba,
+        generation,
+    })
+}
+
+pub fn sample_rgba_bilinear(rgba: &[u8], w: usize, h: usize, ux: f32, uy: f32) -> [f32; 3] {
+    if w < 1 || h < 1 || rgba.len() < w * h * 4 {
+        return [0.0; 3];
+    }
+    let fx = ((ux * 0.5 + 0.5) * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
+    let fy = ((uy * 0.5 + 0.5) * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let get_px = |x: usize, y: usize| -> [f32; 3] {
+        let i = (y * w + x) * 4;
+        [
+            rgba[i] as f32 / 255.0,
+            rgba[i + 1] as f32 / 255.0,
+            rgba[i + 2] as f32 / 255.0,
+        ]
+    };
+    let p00 = get_px(x0, y0);
+    let p10 = get_px(x1, y0);
+    let p01 = get_px(x0, y1);
+    let p11 = get_px(x1, y1);
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let top = p00[c] * (1.0 - tx) + p10[c] * tx;
+        let bot = p01[c] * (1.0 - tx) + p11[c] * tx;
+        out[c] = top * (1.0 - ty) + bot * ty;
+    }
+    out
+}
+
+pub fn apply_sat_gamma(rgb: [f32; 3], saturation: f32, gamma: f32) -> [f32; 3] {
+    let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    let sat = saturation.clamp(0.0, 3.0);
+    let gam = gamma.clamp(0.2, 4.0);
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let s = (luma + (rgb[c] - luma) * sat).clamp(0.0, 1.0);
+        out[c] = s.powf(gam).clamp(0.0, 1.0);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,5 +1777,47 @@ mod tests {
             .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
             .count();
         assert!(lit > 10, "expected lit pixels in AlignCalibration, got {lit}");
+    }
+
+    #[test]
+    fn sat_gamma_identity_and_chroma_boost() {
+        let rgb = [0.8, 0.2, 0.2];
+        let id = apply_sat_gamma(rgb, 1.0, 1.0);
+        assert!((id[0] - rgb[0]).abs() < 1e-5);
+        assert!((id[1] - rgb[1]).abs() < 1e-5);
+        let boosted = apply_sat_gamma(rgb, 1.5, 1.0);
+        assert!(boosted[0] > rgb[0]);
+        assert!(boosted[1] < rgb[1]);
+        for c in boosted {
+            assert!((0.0..=1.0).contains(&c));
+        }
+    }
+
+    #[test]
+    fn clipped_blt_rects_handles_center_and_overhangs() {
+        let bounds = (0, 0, 1920, 1080);
+        let center = compute_clipped_blt_rects(500, 300, 200, 200, 64, 64, bounds).unwrap();
+        assert_eq!(
+            center,
+            ClippedBltRects {
+                dst_x: 0,
+                dst_y: 0,
+                dst_w: 64,
+                dst_h: 64,
+                src_x: 500,
+                src_y: 300,
+                src_w: 200,
+                src_h: 200,
+            }
+        );
+
+        let left_over = compute_clipped_blt_rects(-100, 100, 200, 200, 64, 64, bounds).unwrap();
+        assert_eq!(left_over.src_x, 0);
+        assert_eq!(left_over.src_w, 100);
+        assert_eq!(left_over.dst_x, 32);
+        assert_eq!(left_over.dst_w, 32);
+
+        let outside = compute_clipped_blt_rects(-300, -300, 100, 100, 64, 64, bounds);
+        assert!(outside.is_none());
     }
 }

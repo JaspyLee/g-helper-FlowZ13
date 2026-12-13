@@ -354,10 +354,11 @@ pub enum MatrixMode {
     Telemetry,
     ScrollingText,
     CustomMedia,
+    ScreenMirror,
 }
 
 impl MatrixMode {
-    pub const ALL: [MatrixMode; 13] = [
+    pub const ALL: [MatrixMode; 14] = [
         MatrixMode::Off,
         MatrixMode::AlignCalibration,
         MatrixMode::StaticColor,
@@ -371,6 +372,7 @@ impl MatrixMode {
         MatrixMode::Telemetry,
         MatrixMode::ScrollingText,
         MatrixMode::CustomMedia,
+        MatrixMode::ScreenMirror,
     ];
 
     pub fn label(self) -> &'static str {
@@ -388,6 +390,7 @@ impl MatrixMode {
             MatrixMode::Telemetry => "Live Telemetry",
             MatrixMode::ScrollingText => "Scrolling Text",
             MatrixMode::CustomMedia => "Custom GIF / Image",
+            MatrixMode::ScreenMirror => "Screen Mirror",
         }
     }
 }
@@ -436,6 +439,13 @@ pub struct MatrixConfig {
     pub telemetry_source: MatrixTelemetrySource,
     pub custom_text: String,
     pub media_path: String,
+    pub screen_center_x: f32,
+    pub screen_center_y: f32,
+    pub screen_radius_pct: f32,
+    pub screen_saturation: f32,
+    pub screen_gamma: f32,
+    pub calibrated_rotation_deg: i32,
+    pub calibrated_flip_h: bool,
 }
 
 impl Default for MatrixConfig {
@@ -453,6 +463,13 @@ impl Default for MatrixConfig {
             telemetry_source: MatrixTelemetrySource::Cycle,
             custom_text: "9800X3D".to_string(),
             media_path: String::new(),
+            screen_center_x: 0.5,
+            screen_center_y: 0.5,
+            screen_radius_pct: 0.18,
+            screen_saturation: 1.25,
+            screen_gamma: 1.0,
+            calibrated_rotation_deg: 45,
+            calibrated_flip_h: false,
         }
     }
 }
@@ -564,9 +581,35 @@ impl AppConfig {
         }
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
         self.matrix.rotation_deg = self.matrix.rotation_deg.rem_euclid(360);
+        self.matrix.calibrated_rotation_deg = self.matrix.calibrated_rotation_deg.rem_euclid(360);
         self.matrix.brightness_pct = self.matrix.brightness_pct.min(100);
         self.matrix.speed_pct = self.matrix.speed_pct.clamp(10, 200);
         self.matrix.fps = self.matrix.fps.clamp(5, 30);
+        if !self.matrix.screen_center_x.is_finite() {
+            self.matrix.screen_center_x = 0.5;
+        } else {
+            self.matrix.screen_center_x = self.matrix.screen_center_x.clamp(0.0, 1.0);
+        }
+        if !self.matrix.screen_center_y.is_finite() {
+            self.matrix.screen_center_y = 0.5;
+        } else {
+            self.matrix.screen_center_y = self.matrix.screen_center_y.clamp(0.0, 1.0);
+        }
+        if !self.matrix.screen_radius_pct.is_finite() {
+            self.matrix.screen_radius_pct = 0.18;
+        } else {
+            self.matrix.screen_radius_pct = self.matrix.screen_radius_pct.clamp(0.03, 0.50);
+        }
+        if !self.matrix.screen_saturation.is_finite() {
+            self.matrix.screen_saturation = 1.25;
+        } else {
+            self.matrix.screen_saturation = self.matrix.screen_saturation.clamp(0.5, 2.0);
+        }
+        if !self.matrix.screen_gamma.is_finite() {
+            self.matrix.screen_gamma = 1.0;
+        } else {
+            self.matrix.screen_gamma = self.matrix.screen_gamma.clamp(0.5, 2.2);
+        }
     }
 
     pub fn profile(&self, mode: PerformanceMode) -> &ModeProfile {

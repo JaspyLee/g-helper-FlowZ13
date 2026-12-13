@@ -50,6 +50,10 @@ pub struct GHelperApp {
     updates_only_new: bool,
     update_section_open: HashMap<String, bool>,
     matrix_media_presets: Vec<PathBuf>,
+    matrix_calibrating_prev_mode: Option<MatrixMode>,
+    screen_thumb_tex: Option<egui::TextureHandle>,
+    screen_thumb_gen: u64,
+    screen_dragging_radius: bool,
     theme_applied: Option<bool>,
     snapped_once: bool,
     relaunch_pending: bool,
@@ -69,6 +73,10 @@ impl GHelperApp {
             updates_only_new: false,
             update_section_open: HashMap::new(),
             matrix_media_presets: discover_armoury_crate_gifs(),
+            matrix_calibrating_prev_mode: None,
+            screen_thumb_tex: None,
+            screen_thumb_gen: 0,
+            screen_dragging_radius: false,
             theme_applied: None,
             snapped_once: false,
             relaunch_pending: is_relaunch,
@@ -743,41 +751,177 @@ impl GHelperApp {
 
         // 2. Mounting Angle Calibration (0° - 359°)
         Self::section_card(ui, |ui| {
+            let calibrating =
+                self.matrix_calibrating_prev_mode.is_some() && m_cfg.mode == MatrixMode::AlignCalibration;
+            let differs_from_default = m_cfg.rotation_deg != m_cfg.calibrated_rotation_deg
+                || m_cfg.flip_h != m_cfg.calibrated_flip_h;
+
             ui.horizontal(|ui| {
-                ui.strong("Panel Orientation");
-                ui.weak("Adjust until 'Align ↑ Test' points straight up in your case.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let align_active = m_cfg.enabled && m_cfg.mode == MatrixMode::AlignCalibration;
-                    let btn = egui::Button::new(
-                        RichText::new("Align ↑ Test")
-                            .small()
-                            .color(if align_active { Color32::WHITE } else { ui.visuals().text_color() }),
-                    )
-                    .fill(if align_active {
-                        ROG_CYAN
-                    } else {
-                        ui.visuals().widgets.inactive.bg_fill
-                    });
-                    if ui.add(btn).clicked() {
-                        m_cfg.enabled = true;
-                        m_cfg.mode = MatrixMode::AlignCalibration;
-                        dirty = true;
+                // Left: Interactive 88x88 Rotation Dial (Cyan = Top ↑, Red = Bottom ↓)
+                let dial_size = 88.0;
+                let (dial_rect, dial_resp) =
+                    ui.allocate_exact_size(Vec2::splat(dial_size), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(dial_rect);
+                let dc = dial_rect.center();
+                let dr = dial_size * 0.43;
+
+                if dial_resp.clicked() || dial_resp.dragged() {
+                    if let Some(ptr) = dial_resp.interact_pointer_pos() {
+                        let dx = ptr.x - dc.x;
+                        let dy = ptr.y - dc.y;
+                        if dx * dx + dy * dy > 16.0 {
+                            // 12 o'clock = 0°, clockwise = +angle
+                            let deg = dx.atan2(-dy).to_degrees().round() as i32;
+                            m_cfg.rotation_deg = deg.rem_euclid(360);
+                            dirty = true;
+                        }
                     }
+                }
+
+                painter.circle_filled(dc, dr, Color32::from_rgb(16, 19, 26));
+                painter.circle_stroke(dc, dr, Stroke::new(1.5_f32, Color32::from_rgb(64, 72, 92)));
+                for step in 0..8 {
+                    let a = (step as f32 * 45.0).to_radians();
+                    let p1 = Pos2::new(dc.x + a.sin() * (dr - 4.0), dc.y - a.cos() * (dr - 4.0));
+                    let p2 = Pos2::new(dc.x + a.sin() * dr, dc.y - a.cos() * dr);
+                    painter.line_segment([p1, p2], Stroke::new(1.0_f32, Color32::from_rgb(80, 90, 112)));
+                }
+
+                let ang_rad = (m_cfg.rotation_deg as f32).to_radians();
+                let top_dir = Vec2::new(ang_rad.sin(), -ang_rad.cos());
+                let top_pt = dc + top_dir * (dr - 5.0);
+                let bot_pt = dc - top_dir * (dr - 5.0);
+
+                // Bottom (Red) & Top (Cyan) spokes + dots
+                painter.line_segment([dc, bot_pt], Stroke::new(2.0_f32, ROG_RED));
+                painter.circle_filled(bot_pt, 3.8, ROG_RED);
+                painter.line_segment([dc, top_pt], Stroke::new(2.2_f32, ROG_CYAN));
+                painter.circle_filled(top_pt, 4.5, ROG_CYAN);
+                painter.circle_filled(dc, 12.5, Color32::from_rgb(24, 28, 38));
+                painter.text(
+                    dc,
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}°", m_cfg.rotation_deg),
+                    FontId::proportional(10.5),
+                    Color32::WHITE,
+                );
+                let _ = dial_resp.on_hover_text(
+                    "Drag dial to set angle • Cyan = Top (↑), Red = Bottom (↓)",
+                );
+
+                ui.add_space(6.0);
+
+                // Right: Calibration header, buttons & presets
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Panel Orientation");
+                        ui.weak(format!("Default: {}°", m_cfg.calibrated_rotation_deg));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let align_active = m_cfg.enabled && m_cfg.mode == MatrixMode::AlignCalibration;
+                            let cal_btn = egui::Button::new(
+                                RichText::new("Calibrate Top/Bot")
+                                    .small()
+                                    .color(if align_active {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    }),
+                            )
+                            .fill(if align_active {
+                                ROG_CYAN
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            });
+                            if ui.add(cal_btn).clicked() {
+                                if m_cfg.mode != MatrixMode::AlignCalibration {
+                                    self.matrix_calibrating_prev_mode = Some(m_cfg.mode);
+                                }
+                                m_cfg.enabled = true;
+                                m_cfg.mode = MatrixMode::AlignCalibration;
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        let save_highlight = calibrating || differs_from_default;
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save Default")
+                                .small()
+                                .strong()
+                                .color(if save_highlight {
+                                    Color32::BLACK
+                                } else {
+                                    ui.visuals().text_color()
+                                }),
+                        )
+                        .fill(if save_highlight {
+                            ROG_GREEN
+                        } else {
+                            ui.visuals().widgets.inactive.bg_fill
+                        });
+                        if ui.add(save_btn).clicked() {
+                            m_cfg.calibrated_rotation_deg = m_cfg.rotation_deg;
+                            m_cfg.calibrated_flip_h = m_cfg.flip_h;
+                            if let Some(prev) = self.matrix_calibrating_prev_mode.take() {
+                                m_cfg.mode = prev;
+                            }
+                            dirty = true;
+                            self.push_toast(format!(
+                                "Saved orientation default: {}°",
+                                m_cfg.calibrated_rotation_deg
+                            ));
+                        }
+
+                        if ui
+                            .small_button("Swap Top/Bot")
+                            .on_hover_text("Rotate 180° to swap top and bottom")
+                            .clicked()
+                        {
+                            m_cfg.rotation_deg = (m_cfg.rotation_deg + 180).rem_euclid(360);
+                            dirty = true;
+                        }
+
+                        if differs_from_default
+                            && ui
+                                .small_button(format!("Reset ({}°)", m_cfg.calibrated_rotation_deg))
+                                .clicked()
+                        {
+                            m_cfg.rotation_deg = m_cfg.calibrated_rotation_deg;
+                            m_cfg.flip_h = m_cfg.calibrated_flip_h;
+                            dirty = true;
+                        }
+
+                        if calibrating && ui.small_button("Cancel").clicked() {
+                            m_cfg.rotation_deg = m_cfg.calibrated_rotation_deg;
+                            m_cfg.flip_h = m_cfg.calibrated_flip_h;
+                            if let Some(prev) = self.matrix_calibrating_prev_mode.take() {
+                                m_cfg.mode = prev;
+                            }
+                            dirty = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut m_cfg.rotation_deg, 0..=359)
+                                    .text("Angle")
+                                    .suffix("°"),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui.checkbox(&mut m_cfg.flip_h, "Flip H").changed() {
+                            dirty = true;
+                        }
+                    });
                 });
             });
 
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Slider::new(&mut m_cfg.rotation_deg, 0..=359)
-                            .text("Angle")
-                            .suffix("°"),
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
                 for delta in [-45, -5, -1, 1, 5, 45] {
                     let lbl = if delta > 0 {
                         format!("+{delta}°")
@@ -789,13 +933,7 @@ impl GHelperApp {
                         dirty = true;
                     }
                 }
-                if ui.checkbox(&mut m_cfg.flip_h, "Flip H").changed() {
-                    dirty = true;
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Presets:");
+                ui.separator();
                 for deg in [0, 45, 90, 135, 180, 225, 270, 315] {
                     if ui
                         .selectable_label(m_cfg.rotation_deg == deg, format!("{deg}°"))
@@ -916,6 +1054,214 @@ impl GHelperApp {
                             }
                         });
                     }
+                }
+                MatrixMode::ScreenMirror => {
+                    ui.add_space(6.0);
+                    let mut thumb_dims: Option<(i32, i32)> = None;
+                    {
+                        let thumb_guard = self.ctrl.matrix_screen_thumb.lock();
+                        if let Some(ref t) = *thumb_guard {
+                            thumb_dims = Some((t.screen_w, t.screen_h));
+                            if t.generation != self.screen_thumb_gen {
+                                let img = egui::ColorImage::from_rgba_unmultiplied(
+                                    [t.width, t.height],
+                                    &t.rgba,
+                                );
+                                self.screen_thumb_tex = Some(ui.ctx().load_texture(
+                                    "matrix_screen_thumb",
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                                self.screen_thumb_gen = t.generation;
+                            }
+                        }
+                    }
+
+                    let (sw, sh) = thumb_dims.unwrap_or((3840, 2160));
+                    let avail_w = ui.available_width().max(180.0);
+                    let aspect = (sh as f32 / sw.max(1) as f32).clamp(0.25, 1.0);
+                    let canvas_h = (avail_w * aspect).clamp(90.0, 200.0);
+                    let canvas_w = (canvas_h / aspect).min(avail_w);
+
+                    ui.horizontal(|ui| {
+                        ui.strong("Circular Screen Region");
+                        let cap_px = (m_cfg.screen_radius_pct * sw.min(sh) as f32 * 2.0)
+                            .max(32.0)
+                            .round() as i32;
+                        let cx_px = (m_cfg.screen_center_x * sw as f32).round() as i32;
+                        let cy_px = (m_cfg.screen_center_y * sh as f32).round() as i32;
+                        ui.weak(format!("{cap_px}×{cap_px} px @ ({cx_px}, {cy_px})"));
+                    });
+
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(canvas_w, canvas_h),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(12, 14, 18));
+
+                    if let Some(ref tex) = self.screen_thumb_tex {
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Capturing screen preview...",
+                            FontId::proportional(12.0),
+                            Color32::GRAY,
+                        );
+                    }
+
+                    let min_dim = rect.width().min(rect.height());
+                    let c_pos = Pos2::new(
+                        rect.left() + m_cfg.screen_center_x * rect.width(),
+                        rect.top() + m_cfg.screen_center_y * rect.height(),
+                    );
+                    let r_ui = (m_cfg.screen_radius_pct * min_dim).max(6.0);
+                    let handle_pos = Pos2::new(c_pos.x + r_ui, c_pos.y);
+
+                    if resp.drag_started() {
+                        if let Some(ptr) = resp.interact_pointer_pos() {
+                            let dist_c = ptr.distance(c_pos);
+                            let dist_h = ptr.distance(handle_pos);
+                            self.screen_dragging_radius =
+                                dist_h < 14.0 || (dist_c - r_ui).abs() < 8.0;
+                        }
+                    }
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(ptr) = resp.interact_pointer_pos() {
+                            if self.screen_dragging_radius {
+                                let dist = ptr.distance(c_pos);
+                                m_cfg.screen_radius_pct = (dist / min_dim).clamp(0.03, 0.50);
+                            } else {
+                                m_cfg.screen_center_x =
+                                    ((ptr.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                m_cfg.screen_center_y =
+                                    ((ptr.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                            }
+                            dirty = true;
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.screen_dragging_radius = false;
+                    }
+
+                    // Draw circle overlay, dark contrast halo, crosshair, and resize handle
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, Color32::from_rgb(56, 62, 78)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.circle_stroke(
+                        c_pos,
+                        r_ui,
+                        Stroke::new(3.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
+                    );
+                    painter.circle_stroke(c_pos, r_ui, Stroke::new(1.8_f32, ROG_CYAN));
+                    painter.line_segment(
+                        [Pos2::new(c_pos.x - 5.0, c_pos.y), Pos2::new(c_pos.x + 5.0, c_pos.y)],
+                        Stroke::new(1.2_f32, Color32::WHITE),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(c_pos.x, c_pos.y - 5.0), Pos2::new(c_pos.x, c_pos.y + 5.0)],
+                        Stroke::new(1.2_f32, Color32::WHITE),
+                    );
+                    painter.circle_filled(handle_pos, 4.5, Color32::WHITE);
+                    painter.circle_stroke(handle_pos, 4.5, Stroke::new(1.5_f32, ROG_CYAN));
+
+                    let _ = resp.on_hover_text(
+                        "Click/drag inside to move circle • Drag perimeter or white handle to resize",
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("Quick Region:");
+                        for (lbl, cx, cy, rad) in [
+                            ("Center", 0.50f32, 0.50f32, 0.18f32),
+                            ("Top-Left", 0.15, 0.20, 0.14),
+                            ("Top-Right", 0.85, 0.20, 0.14),
+                            ("Bot-Left", 0.15, 0.80, 0.14),
+                            ("Bot-Right", 0.85, 0.80, 0.14),
+                            ("Full Height", 0.50, 0.50, 0.48),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                m_cfg.screen_center_x = cx;
+                                m_cfg.screen_center_y = cy;
+                                m_cfg.screen_radius_pct = rad;
+                                dirty = true;
+                            }
+                        }
+                    });
+
+                    let mut rad_pct = m_cfg.screen_radius_pct * 100.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut rad_pct, 3.0..=50.0)
+                                .text("Radius")
+                                .suffix("%")
+                                .max_decimals(1),
+                        )
+                        .changed()
+                    {
+                        m_cfg.screen_radius_pct = (rad_pct / 100.0).clamp(0.03, 0.50);
+                        dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        let mut x_pct = m_cfg.screen_center_x * 100.0;
+                        let mut y_pct = m_cfg.screen_center_y * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                    .text("X")
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            m_cfg.screen_center_x = (x_pct / 100.0).clamp(0.0, 1.0);
+                            dirty = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                    .text("Y")
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            m_cfg.screen_center_y = (y_pct / 100.0).clamp(0.0, 1.0);
+                            dirty = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut m_cfg.screen_saturation, 0.5..=2.0)
+                                    .text("Saturation")
+                                    .max_decimals(2),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut m_cfg.screen_gamma, 0.5..=2.2)
+                                    .text("Gamma")
+                                    .max_decimals(2),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -2252,6 +2598,9 @@ impl eframe::App for GHelperApp {
         }
 
         self.process_signals(ctx);
+        self.ctrl
+            .matrix_tab_active
+            .store(self.tab == Tab::Matrix, Ordering::Relaxed);
 
         let (dark, topmost) = {
             let c = self.ctrl.config.lock();

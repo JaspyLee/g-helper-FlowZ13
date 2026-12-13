@@ -5,7 +5,8 @@ use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::gpu::GpuControl;
 use crate::hardware::haptics;
 use crate::hardware::matrix::{
-    grid_to_leds, MatrixControl, MatrixPreviewFrame, MatrixRenderer,
+    capture_desktop_thumbnail, grid_to_leds, MatrixControl, MatrixPreviewFrame, MatrixRenderer,
+    ScreenThumbnail,
 };
 use crate::hardware::mobo::{MoboControl, MoboFan};
 use crate::hardware::power;
@@ -47,6 +48,8 @@ pub struct Controller {
     pub matrix: Arc<MatrixControl>,
     pub matrix_preview: Arc<Mutex<MatrixPreviewFrame>>,
     pub matrix_media_status: Arc<Mutex<(Option<(u32, u32, usize)>, Option<String>)>>,
+    pub matrix_screen_thumb: Arc<Mutex<Option<ScreenThumbnail>>>,
+    pub matrix_tab_active: Arc<AtomicBool>,
     pub sys_info: SystemInfo,
     pub config: Arc<Mutex<AppConfig>>,
     pub sensors: Arc<Mutex<SensorSnapshot>>,
@@ -118,6 +121,8 @@ impl Controller {
             matrix,
             matrix_preview: Arc::new(Mutex::new(MatrixPreviewFrame::default())),
             matrix_media_status: Arc::new(Mutex::new((None, None))),
+            matrix_screen_thumb: Arc::new(Mutex::new(None)),
+            matrix_tab_active: Arc::new(AtomicBool::new(false)),
             sys_info,
             config,
             sensors: sensors_snap,
@@ -238,10 +243,23 @@ impl Controller {
                 let mut renderer = MatrixRenderer::new();
                 let mut was_active = false;
                 let mut last_hw_retry = Instant::now() - Duration::from_secs(10);
+                let mut last_thumb_at = Instant::now() - Duration::from_secs(1);
+                let mut thumb_gen = 1u64;
 
                 while !stop_mx.load(Ordering::Relaxed) {
                     let m_cfg = ctrl_mx.config.lock().matrix.clone();
                     let active = m_cfg.enabled && m_cfg.mode != MatrixMode::Off;
+
+                    if m_cfg.mode == MatrixMode::ScreenMirror
+                        && ctrl_mx.matrix_tab_active.load(Ordering::Relaxed)
+                        && last_thumb_at.elapsed() >= Duration::from_millis(160)
+                    {
+                        if let Some(thumb) = capture_desktop_thumbnail(thumb_gen) {
+                            *ctrl_mx.matrix_screen_thumb.lock() = Some(thumb);
+                            thumb_gen = thumb_gen.wrapping_add(1).max(1);
+                        }
+                        last_thumb_at = Instant::now();
+                    }
 
                     if active {
                         let snap = ctrl_mx.sensors.lock().clone();
