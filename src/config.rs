@@ -1,0 +1,496 @@
+use crate::logger;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum PerformanceMode {
+    Balanced = 0,
+    Turbo = 1,
+    Silent = 2,
+}
+
+impl PerformanceMode {
+    pub const ALL: [PerformanceMode; 3] = [
+        PerformanceMode::Silent,
+        PerformanceMode::Balanced,
+        PerformanceMode::Turbo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PerformanceMode::Silent => "Silent",
+            PerformanceMode::Balanced => "Balanced",
+            PerformanceMode::Turbo => "Turbo",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            PerformanceMode::Balanced => "balanced",
+            PerformanceMode::Turbo => "turbo",
+            PerformanceMode::Silent => "silent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuraMode {
+    Off = 0,
+    Static = 1,
+    Breathe = 2,
+    ColorCycle = 4,
+    Rainbow = 5,
+    Strobe = 3,
+}
+
+impl AuraMode {
+    pub const ALL: [AuraMode; 6] = [
+        AuraMode::Static,
+        AuraMode::Breathe,
+        AuraMode::ColorCycle,
+        AuraMode::Rainbow,
+        AuraMode::Strobe,
+        AuraMode::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AuraMode::Off => "Off",
+            AuraMode::Static => "Static",
+            AuraMode::Breathe => "Breathe",
+            AuraMode::ColorCycle => "Color Cycle",
+            AuraMode::Rainbow => "Rainbow",
+            AuraMode::Strobe => "Strobe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuraSpeed {
+    Slow = 0,
+    Normal = 1,
+    Fast = 2,
+}
+
+impl AuraSpeed {
+    pub const ALL: [AuraSpeed; 3] = [AuraSpeed::Slow, AuraSpeed::Normal, AuraSpeed::Fast];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AuraSpeed::Slow => "Slow",
+            AuraSpeed::Normal => "Normal",
+            AuraSpeed::Fast => "Fast",
+        }
+    }
+}
+
+/// 8-point motherboard fan curve: 8 temperatures (°C) + 8 fan duty (%).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanCurve {
+    pub temps: [u8; 8],
+    pub speeds: [u8; 8],
+}
+
+impl FanCurve {
+    /// Ensures strictly ascending temperatures and monotonic non-decreasing speeds.
+    pub fn normalize(&mut self, clamp_grid: bool) {
+        let mut prev_t = 20u8;
+        for i in 0..8 {
+            let mut t = self.temps[i].clamp(20, 105);
+            if clamp_grid {
+                let min_x = (25 + (i as u8) * 10).min(100);
+                let max_x = (min_x + 10).min(105);
+                t = t.clamp(min_x, max_x);
+            } else if i > 0 && t <= prev_t {
+                t = prev_t.saturating_add(4).min(105);
+            }
+            self.temps[i] = t;
+            self.speeds[i] = self.speeds[i].min(100);
+            prev_t = t;
+        }
+    }
+
+    pub fn default_cpu(mode: PerformanceMode) -> Self {
+        match mode {
+            PerformanceMode::Silent => Self {
+                temps: [30, 45, 55, 65, 72, 78, 84, 90],
+                speeds: [20, 22, 28, 35, 45, 58, 75, 100],
+            },
+            PerformanceMode::Balanced => Self {
+                temps: [30, 45, 55, 65, 72, 78, 84, 90],
+                speeds: [25, 32, 42, 55, 68, 82, 92, 100],
+            },
+            PerformanceMode::Turbo => Self {
+                temps: [30, 40, 50, 60, 68, 74, 80, 85],
+                speeds: [40, 50, 62, 74, 84, 92, 98, 100],
+            },
+        }
+    }
+
+    pub fn default_chassis(mode: PerformanceMode) -> Self {
+        match mode {
+            PerformanceMode::Silent => Self {
+                temps: [30, 45, 55, 65, 72, 78, 84, 90],
+                speeds: [15, 20, 26, 34, 44, 56, 70, 90],
+            },
+            PerformanceMode::Balanced => Self {
+                temps: [30, 45, 55, 65, 72, 78, 84, 90],
+                speeds: [25, 30, 40, 52, 65, 78, 90, 100],
+            },
+            PerformanceMode::Turbo => Self {
+                temps: [30, 40, 50, 60, 68, 74, 80, 85],
+                speeds: [35, 45, 58, 70, 82, 90, 96, 100],
+            },
+        }
+    }
+
+    pub fn default_pump(mode: PerformanceMode) -> Self {
+        match mode {
+            PerformanceMode::Silent => Self {
+                temps: [30, 45, 55, 65, 72, 78, 84, 90],
+                speeds: [55, 60, 65, 72, 80, 88, 95, 100],
+            },
+            PerformanceMode::Balanced => Self {
+                temps: [30, 45, 55, 65, 72, 78, 84, 90],
+                speeds: [65, 70, 75, 82, 88, 94, 98, 100],
+            },
+            PerformanceMode::Turbo => Self {
+                temps: [30, 40, 50, 60, 68, 74, 80, 85],
+                speeds: [80, 85, 90, 94, 98, 100, 100, 100],
+            },
+        }
+    }
+}
+
+/// Per-performance-mode desktop tuning profile (AMD Ryzen 7 9800X3D + RTX 5070 Ti + B650E-I).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeProfile {
+    pub apply_power: bool,
+    pub ppt_watts: u32,
+    pub tdc_amps: u32,
+    pub edc_amps: u32,
+    pub tjmax_c: u32,
+    pub pbo_boost_mhz: u16,
+    pub pbo_scalar: u8,
+    /// Windows CPU Boost mode (0=Disabled, 2=Aggressive, 4=Efficient Aggressive, etc.)
+    pub cpu_boost: i32,
+
+    pub apply_co: bool,
+    pub co_all_core: i32, // -50..=30
+    pub co_per_core_enabled: bool,
+    pub co_per_core: [i32; 8],
+
+    pub apply_gpu: bool,
+    pub gpu_power_watts: u32, // 250..=300W on RTX 5070 Ti
+
+    pub apply_fans: bool,
+    pub cpu_fan: FanCurve,
+    pub chassis_fan: FanCurve,
+    pub aio_pump: FanCurve,
+}
+
+impl Default for ModeProfile {
+    fn default() -> Self {
+        Self::default_for(PerformanceMode::Balanced)
+    }
+}
+
+impl ModeProfile {
+    pub fn default_for(mode: PerformanceMode) -> Self {
+        match mode {
+            PerformanceMode::Silent => Self {
+                apply_power: false,
+                ppt_watts: 65,
+                tdc_amps: 45,
+                edc_amps: 75,
+                tjmax_c: 75,
+                pbo_boost_mhz: 0,
+                pbo_scalar: 1,
+                cpu_boost: 0,
+                apply_co: false,
+                co_all_core: -20,
+                co_per_core_enabled: false,
+                co_per_core: [-20; 8],
+                apply_gpu: false,
+                gpu_power_watts: 250,
+                apply_fans: false,
+                cpu_fan: FanCurve::default_cpu(mode),
+                chassis_fan: FanCurve::default_chassis(mode),
+                aio_pump: FanCurve::default_pump(mode),
+            },
+            PerformanceMode::Balanced => Self {
+                apply_power: false,
+                ppt_watts: 120,
+                tdc_amps: 90,
+                edc_amps: 140,
+                tjmax_c: 85,
+                pbo_boost_mhz: 0,
+                pbo_scalar: 1,
+                cpu_boost: 4, // Efficient Aggressive
+                apply_co: false,
+                co_all_core: -20,
+                co_per_core_enabled: false,
+                co_per_core: [-20; 8],
+                apply_gpu: false,
+                gpu_power_watts: 280,
+                apply_fans: false,
+                cpu_fan: FanCurve::default_cpu(mode),
+                chassis_fan: FanCurve::default_chassis(mode),
+                aio_pump: FanCurve::default_pump(mode),
+            },
+            PerformanceMode::Turbo => Self {
+                apply_power: false,
+                ppt_watts: 162,
+                tdc_amps: 120,
+                edc_amps: 180,
+                tjmax_c: 95,
+                pbo_boost_mhz: 200,
+                pbo_scalar: 1,
+                cpu_boost: 2, // Aggressive
+                apply_co: false,
+                co_all_core: -25,
+                co_per_core_enabled: false,
+                co_per_core: [-25; 8],
+                apply_gpu: false,
+                gpu_power_watts: 300,
+                apply_fans: false,
+                cpu_fan: FanCurve::default_cpu(mode),
+                chassis_fan: FanCurve::default_chassis(mode),
+                aio_pump: FanCurve::default_pump(mode),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TvWakeMethod {
+    Both,
+    WakeOnLan,
+    HdmiCec,
+}
+
+impl TvWakeMethod {
+    pub const ALL: [TvWakeMethod; 3] = [
+        TvWakeMethod::Both,
+        TvWakeMethod::WakeOnLan,
+        TvWakeMethod::HdmiCec,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TvWakeMethod::Both => "Wake-on-LAN + HDMI-CEC",
+            TvWakeMethod::WakeOnLan => "Wake-on-LAN Only",
+            TvWakeMethod::HdmiCec => "HDMI-CEC Only (Pulse-Eight)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TvWakeConfig {
+    pub enabled: bool,
+    pub method: TvWakeMethod,
+    pub wake_on_screen_wake: bool,
+    pub wake_on_dualsense: bool,
+    pub mac_address: String,
+    pub broadcast_ip: String,
+    pub cec_client_path: String,
+    pub cec_active_source: bool,
+    pub cec_hdmi_port: u8,
+    pub webos_enabled: bool,
+    pub tv_ip: String,
+    pub webos_client_key: String,
+    pub cooldown_secs: u64,
+    pub quiet_hours_enabled: bool,
+    pub quiet_start_hour: u8,
+    pub quiet_start_minute: u8,
+    pub quiet_end_hour: u8,
+    pub quiet_end_minute: u8,
+    pub quiet_allow_dualsense: bool,
+}
+
+impl Default for TvWakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            method: TvWakeMethod::Both,
+            wake_on_screen_wake: true,
+            wake_on_dualsense: true,
+            mac_address: String::new(),
+            broadcast_ip: "Auto".to_string(),
+            cec_client_path: String::new(),
+            cec_active_source: true,
+            cec_hdmi_port: 4,
+            webos_enabled: true,
+            tv_ip: String::new(),
+            webos_client_key: String::new(),
+            cooldown_secs: 10,
+            quiet_hours_enabled: false,
+            quiet_start_hour: 23,
+            quiet_start_minute: 0,
+            quiet_end_hour: 8,
+            quiet_end_minute: 0,
+            quiet_allow_dualsense: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub active_mode: PerformanceMode,
+    pub profiles: BTreeMap<String, ModeProfile>,
+
+    // Motherboard Aura RGB (0B05:19AF) & Windows Dynamic Lighting
+    pub aura_brightness_pct: u8, // 0..=100
+    pub aura_mode: AuraMode,
+    pub aura_speed: AuraSpeed,
+    pub aura_color: [u8; 3],
+    pub windows_dynamic_lighting: bool,
+
+    // System & UI
+    pub disable_aspm: bool,
+    pub disable_standby_net: bool,
+    pub clamp_fan_grid: bool,
+    pub dark_theme: bool,
+    pub always_on_top: bool,
+    pub start_minimized: bool,
+
+    // LG C1 TV Wake
+    pub tv_wake: TvWakeConfig,
+
+    // Expandable controller roster visible slots (2..=8)
+    pub visible_controller_slots: usize,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        for mode in PerformanceMode::ALL {
+            profiles.insert(mode.key().to_string(), ModeProfile::default_for(mode));
+        }
+
+        Self {
+            active_mode: PerformanceMode::Balanced,
+            profiles,
+            aura_brightness_pct: 80,
+            aura_mode: AuraMode::Static,
+            aura_speed: AuraSpeed::Normal,
+            aura_color: [235, 38, 60], // ROG crimson
+            windows_dynamic_lighting: false,
+            disable_aspm: false,
+            disable_standby_net: false,
+            clamp_fan_grid: false,
+            dark_theme: true,
+            always_on_top: false,
+            start_minimized: false,
+            tv_wake: TvWakeConfig::default(),
+            visible_controller_slots: 2,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let portable = dir.join("config.json");
+                if portable.exists() {
+                    return portable;
+                }
+            }
+        }
+        logger::app_data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let clean = text.trim_start_matches('\u{FEFF}');
+                match serde_json::from_str::<AppConfig>(clean) {
+                    Ok(mut cfg) => {
+                        cfg.ensure_profiles();
+                        crate::log_info!("Loaded config from {}", path.display());
+                        cfg
+                    }
+                    Err(e) => {
+                        crate::log_info!("Config parse error ({e}), using defaults");
+                        Self::default()
+                    }
+                }
+            }
+            Err(_) => {
+                let cfg = Self::default();
+                let _ = cfg.save();
+                cfg
+            }
+        }
+    }
+
+    pub fn ensure_profiles(&mut self) {
+        for mode in PerformanceMode::ALL {
+            self.profiles
+                .entry(mode.key().to_string())
+                .or_insert_with(|| ModeProfile::default_for(mode));
+        }
+        self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
+    }
+
+    pub fn profile(&self, mode: PerformanceMode) -> &ModeProfile {
+        self.profiles
+            .get(mode.key())
+            .expect("profiles initialized for all modes")
+    }
+
+    pub fn profile_mut(&mut self, mode: PerformanceMode) -> &mut ModeProfile {
+        self.ensure_profiles();
+        self.profiles
+            .get_mut(mode.key())
+            .expect("profiles initialized for all modes")
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &path)
+            .or_else(|_| fs::write(&path, &json))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fan_curve_normalize_preserves_ascending_temps() {
+        let mut curve = FanCurve::default_cpu(PerformanceMode::Balanced);
+        curve.temps[2] = curve.temps[1];
+        curve.normalize(false);
+        assert!(curve.temps[2] > curve.temps[1]);
+    }
+
+    #[test]
+    fn config_serialization_roundtrip() {
+        let cfg = AppConfig::default();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.profile(PerformanceMode::Silent).ppt_watts, 65);
+        assert_eq!(decoded.profile(PerformanceMode::Turbo).ppt_watts, 162);
+        assert_eq!(decoded.profile(PerformanceMode::Turbo).pbo_boost_mhz, 200);
+        assert_eq!(decoded.profile(PerformanceMode::Turbo).gpu_power_watts, 300);
+    }
+}

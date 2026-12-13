@@ -1,0 +1,268 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod controller;
+mod hardware;
+mod logger;
+mod ui;
+
+use config::{AppConfig, PerformanceMode};
+use controller::{Controller, WINDOW_TITLE};
+use hardware::aio::AioControl;
+use hardware::aura::{self, AuraControl};
+use hardware::display;
+use hardware::gpu::GpuControl;
+use hardware::mobo::MoboControl;
+use hardware::ryzen::RyzenControl;
+use hardware::sensors::SystemInfo;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use ui::app::GHelperApp;
+use ui::icon::window_icon_rgba;
+use ui::tray;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
+
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(0xFFFF_FFFF);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if let Some(cmd) = args.first().map(|s| s.as_str()) {
+        match cmd {
+            "--info" | "info" => {
+                attach_parent_console();
+                run_diagnostics();
+                return;
+            }
+            "--mode" => {
+                if let Some(m) = args.get(1) {
+                    attach_parent_console();
+                    run_cli_mode(m);
+                    return;
+                }
+            }
+            "--wake-tv" | "wake-tv" => {
+                attach_parent_console();
+                let cfg = AppConfig::load();
+                match hardware::tv_wake::execute_tv_wake(
+                    &cfg.tv_wake,
+                    hardware::tv_wake::TvWakeTrigger::Manual,
+                ) {
+                    Ok(msg) => println!("LG C1 wake OK: {msg}"),
+                    Err(e) => eprintln!("LG C1 wake failed: {e}"),
+                }
+                return;
+            }
+            "--help" | "-h" => {
+                attach_parent_console();
+                println!(
+                    "g-helper-x3d {}\n\
+                     Usage:\n  \
+                     g-helper-x3d                   Launch GUI + system tray\n  \
+                     g-helper-x3d --minimized       Start hidden in system tray\n  \
+                     g-helper-x3d --mode <m>        Set silent|balanced|turbo & exit\n  \
+                     g-helper-x3d --wake-tv         Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
+                     g-helper-x3d --info            Print live 9800X3D desktop diagnostics",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let is_relaunch = args.iter().any(|a| a == "--relaunch");
+    let mut _instance_mutex = acquire_single_instance_mutex();
+    if _instance_mutex.is_none() && is_relaunch {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            _instance_mutex = acquire_single_instance_mutex();
+            if _instance_mutex.is_some() {
+                break;
+            }
+        }
+    }
+    if _instance_mutex.is_none() {
+        log_info!("Another instance of G-Helper X3D is already running.");
+        return;
+    }
+
+    let start_minimized = if is_relaunch {
+        false
+    } else {
+        args.iter().any(|a| a == "--minimized") || AppConfig::load().start_minimized
+    };
+
+    let ctrl = Controller::new();
+    let _tray_handles = tray::create_tray(ctrl.clone());
+
+    let (rgba, w, h) = window_icon_rgba();
+    let icon_data = egui::IconData {
+        rgba,
+        width: w,
+        height: h,
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_inner_size([500.0, 680.0])
+        .with_min_inner_size([450.0, 560.0])
+        .with_resizable(true)
+        .with_visible(!start_minimized)
+        .with_icon(icon_data);
+    if start_minimized {
+        viewport = viewport.with_position([-32000.0, -32000.0]);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    let app_ctrl = ctrl.clone();
+    let res = eframe::run_native(
+        "G-Helper X3D",
+        options,
+        Box::new(move |cc| {
+            app_ctrl.attach_ui_context(cc.egui_ctx.clone(), start_minimized);
+            Ok(Box::new(GHelperApp::new(app_ctrl, start_minimized)))
+        }),
+    );
+
+    ctrl.shutdown();
+    if let Err(e) = res {
+        log_info!("eframe exited with error: {e}");
+    }
+}
+
+fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
+    let name: Vec<u16> = OsStr::new(r"Local\GHelperX3DRustSingleInstance")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.ok()?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return None;
+    }
+    Some(h)
+}
+
+fn run_cli_mode(name: &str) {
+    let mode = match name.to_ascii_lowercase().as_str() {
+        "silent" | "quiet" => PerformanceMode::Silent,
+        "turbo" | "perf" | "performance" => PerformanceMode::Turbo,
+        _ => PerformanceMode::Balanced,
+    };
+    let cfg = AppConfig::load();
+    let prof = cfg.profile(mode);
+    let ryzen = RyzenControl::new();
+    let gpu = GpuControl::new();
+    hardware::power::set_windows_power_mode(mode);
+    hardware::power::set_cpu_boost(prof.cpu_boost);
+    if prof.apply_power {
+        let msg = ryzen.set_pbo_limits(prof.ppt_watts, prof.tdc_amps, prof.edc_amps);
+        println!("PBO: {msg}");
+    }
+    if prof.apply_gpu {
+        let _ = gpu.set_power_limit_watts(prof.gpu_power_watts);
+    }
+    println!("Set mode to {}", mode.label());
+}
+
+fn run_diagnostics() {
+    let info = SystemInfo::detect();
+    let ryzen = RyzenControl::new();
+    let mobo = MoboControl::new();
+    let gpu = GpuControl::new();
+    let aura = AuraControl::detect();
+    let aio = AioControl::detect();
+    let disp = display::find_primary_display();
+    let hids = aura::enumerate_asus_hid(None);
+
+    println!("=== G-Helper X3D Diagnostics ===");
+    println!("Motherboard  : {} ({})", info.model, info.manufacturer);
+    println!("BIOS         : {}", info.bios_version);
+    println!("CPU          : {}", info.cpu_name);
+    println!("Elevated     : {}", hardware::services::is_elevated());
+    println!(
+        "Ryzen Ctrl   : {} ({})",
+        ryzen.backend_status().label(),
+        ryzen.info_summary()
+    );
+    println!("Mobo WMI     : {}", mobo.status().label());
+    let ms = mobo.read_sensors();
+    println!(
+        "Mobo Sensors : CPU Fan={:?} RPM | CHA={:?} RPM | AIO={:?} RPM | MB={:?}°C",
+        ms.cpu_fan_rpm, ms.chassis_fan_rpm, ms.aio_pump_rpm, ms.mobo_temp_c
+    );
+    if let Some(gt) = gpu.read_telemetry() {
+        println!(
+            "GPU (NVML)   : {} | {:.0}°C | {:.1}W / {}W ({}-{}W) | {}MHz | Fan {:?}%",
+            gt.name,
+            gt.temp_c.unwrap_or(0.0),
+            gt.power_w.unwrap_or(0.0),
+            gt.power_limit_w,
+            gt.min_power_w,
+            gt.max_power_w,
+            gt.core_clock_mhz.unwrap_or(0),
+            gt.fan_percent
+        );
+    } else {
+        println!("GPU (NVML)   : Unavailable");
+    }
+    if let Some(d) = disp {
+        println!(
+            "Display      : {} ({}) {}x{} @ {}Hz (avail: {:?})",
+            d.friendly_name, d.gdi_name, d.width, d.height, d.current_hz, d.available_hz
+        );
+    }
+    println!(
+        "Aura MB HID  : {}",
+        if aura.is_connected() { "Connected (0B05:19AF)" } else { "Not detected" }
+    );
+    println!(
+        "ROG RYUO III : {}",
+        if aio.is_detected() { "Detected (0B05:1A51)" } else { "Not detected" }
+    );
+    println!(
+        "DualSense    : {}",
+        if hardware::tv_wake::is_dualsense_connected() { "Connected" } else { "Not detected" }
+    );
+    let roster = hardware::controllers::scan_controllers();
+    println!(
+        "Controllers  : {}/8 (BT {}/7, USB {})",
+        roster.total_count(),
+        roster.bt_count(),
+        roster.usb_count()
+    );
+    for dev in &roster.devices {
+        println!(
+            "  Slot {}: {} [{}] ({}) {:04X}:{:04X}",
+            dev.slot_index,
+            dev.name,
+            dev.kind.badge(),
+            dev.transport.label(),
+            dev.vid,
+            dev.pid
+        );
+    }
+    println!("ASUS HIDs    : {} vendor endpoint(s)", hids.len());
+    for ep in hids {
+        println!(
+            "  PID=0x{:04X} usage=0x{:04X} feat={} out={} in={}",
+            ep.pid, ep.usage_page, ep.feature_len, ep.output_len, ep.input_len
+        );
+    }
+}

@@ -1,0 +1,193 @@
+use crate::config::PerformanceMode;
+use crate::controller::Controller;
+use crate::hardware::controllers::{MAX_BT_CONTROLLERS, MAX_TOTAL_CONTROLLERS};
+use crate::hardware::tv_wake::TvWakeTrigger;
+use crate::ui::icon::tray_icon_rgba;
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
+
+pub struct TrayHandles {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for TrayHandles {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn format_controllers_submenu_label(total: usize) -> String {
+    format!("Controllers ({total}/{MAX_TOTAL_CONTROLLERS})")
+}
+
+fn format_controllers_status_label(total: usize, bt: usize, usb: usize) -> String {
+    if total == 0 {
+        format!("Connected: 0/{MAX_TOTAL_CONTROLLERS} (None)")
+    } else {
+        format!(
+            "Connected: {total}/{MAX_TOTAL_CONTROLLERS} (BT {bt}/{MAX_BT_CONTROLLERS}, USB {usb})"
+        )
+    }
+}
+
+pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    std::thread::Builder::new()
+        .name("tray-thread".into())
+        .spawn(move || {
+            let (rgba, w, h) = tray_icon_rgba();
+            let Ok(icon) = Icon::from_rgba(rgba, w, h) else {
+                return;
+            };
+
+            let (init_total, init_bt, init_usb) = {
+                let r = ctrl.controller_roster.lock();
+                (r.total_count(), r.bt_count(), r.usb_count())
+            };
+
+            let menu = Menu::new();
+            let item_toggle = MenuItem::new("Open / Hide G-Helper X3D", true, None);
+
+            let submenu_controllers =
+                Submenu::new(format_controllers_submenu_label(init_total), true);
+            let item_ctrl_status = MenuItem::new(
+                format_controllers_status_label(init_total, init_bt, init_usb),
+                false,
+                None,
+            );
+            let item_ctrl_open = MenuItem::new("Open Controllers Tab", true, None);
+            let item_ctrl_disconnect_all =
+                MenuItem::new("Disconnect All Controllers", init_total > 0, None);
+            let _ = submenu_controllers.append_items(&[
+                &item_ctrl_status,
+                &PredefinedMenuItem::separator(),
+                &item_ctrl_open,
+                &item_ctrl_disconnect_all,
+            ]);
+
+            let item_silent = MenuItem::new("Mode: Silent (65W Eco)", true, None);
+            let item_balanced = MenuItem::new("Mode: Balanced (120W)", true, None);
+            let item_turbo = MenuItem::new("Mode: Turbo (162W +200)", true, None);
+            let item_hz = MenuItem::new("Toggle Refresh Rate (60 / Max Hz)", true, None);
+            let item_wake_tv = MenuItem::new("Wake LG C1 TV", true, None);
+            let item_quit = MenuItem::new("Quit", true, None);
+
+            let id_toggle = item_toggle.id().clone();
+            let id_ctrl_open = item_ctrl_open.id().clone();
+            let id_ctrl_disconnect_all = item_ctrl_disconnect_all.id().clone();
+            let id_silent = item_silent.id().clone();
+            let id_balanced = item_balanced.id().clone();
+            let id_turbo = item_turbo.id().clone();
+            let id_hz = item_hz.id().clone();
+            let id_wake_tv = item_wake_tv.id().clone();
+            let id_quit = item_quit.id().clone();
+
+            let _ = menu.append_items(&[
+                &item_toggle,
+                &PredefinedMenuItem::separator(),
+                &submenu_controllers,
+                &PredefinedMenuItem::separator(),
+                &item_silent,
+                &item_balanced,
+                &item_turbo,
+                &PredefinedMenuItem::separator(),
+                &item_hz,
+                &item_wake_tv,
+                &PredefinedMenuItem::separator(),
+                &item_quit,
+            ]);
+
+            let Ok(tray) = TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
+                .with_tooltip("G-Helper X3D")
+                .with_icon(icon)
+                .build()
+            else {
+                return;
+            };
+
+            let menu_rx = MenuEvent::receiver();
+            let tray_rx = TrayIconEvent::receiver();
+            let mut last_counts = (init_total, init_bt, init_usb);
+            let mut last_sync = Instant::now();
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                }
+
+                while let Ok(ev) = tray_rx.try_recv() {
+                    if let TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } = ev
+                    {
+                        ctrl.show_window();
+                    }
+                }
+
+                while let Ok(ev) = menu_rx.try_recv() {
+                    if ev.id == id_toggle {
+                        ctrl.toggle_window();
+                    } else if ev.id == id_ctrl_open {
+                        ctrl.open_controllers_tab();
+                    } else if ev.id == id_ctrl_disconnect_all {
+                        ctrl.disconnect_all_controllers_async();
+                    } else if ev.id == id_silent {
+                        ctrl.set_performance_mode(PerformanceMode::Silent, true);
+                    } else if ev.id == id_balanced {
+                        ctrl.set_performance_mode(PerformanceMode::Balanced, true);
+                    } else if ev.id == id_turbo {
+                        ctrl.set_performance_mode(PerformanceMode::Turbo, true);
+                    } else if ev.id == id_hz {
+                        ctrl.toggle_refresh_rate();
+                    } else if ev.id == id_wake_tv {
+                        ctrl.trigger_tv_wake_async(TvWakeTrigger::Manual);
+                    } else if ev.id == id_quit {
+                        drop(tray);
+                        ctrl.request_quit();
+                        return;
+                    }
+                }
+
+                if last_sync.elapsed() >= Duration::from_millis(450) {
+                    last_sync = Instant::now();
+                    let counts = {
+                        let r = ctrl.controller_roster.lock();
+                        (r.total_count(), r.bt_count(), r.usb_count())
+                    };
+                    if counts != last_counts {
+                        last_counts = counts;
+                        let (total, bt, usb) = counts;
+                        submenu_controllers.set_text(format_controllers_submenu_label(total));
+                        item_ctrl_status.set_text(format_controllers_status_label(total, bt, usb));
+                        item_ctrl_disconnect_all.set_enabled(total > 0);
+                        let tip = if total > 0 {
+                            format!("G-Helper X3D • {total}/{MAX_TOTAL_CONTROLLERS} Controllers")
+                        } else {
+                            "G-Helper X3D".to_string()
+                        };
+                        let _ = tray.set_tooltip(Some(tip));
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })
+        .ok()?;
+
+    Some(TrayHandles { stop })
+}
