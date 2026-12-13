@@ -517,13 +517,34 @@ impl GHelperApp {
                         .checkbox(&mut cfg.windows_dynamic_lighting, "Win Dynamic Lighting")
                         .changed()
                     {
-                        let _ = self
+                        match self
                             .ctrl
                             .mobo
-                            .set_windows_dynamic_lighting(cfg.windows_dynamic_lighting);
-                        let mut c = self.ctrl.config.lock();
-                        c.windows_dynamic_lighting = cfg.windows_dynamic_lighting;
-                        let _ = c.save();
+                            .set_windows_dynamic_lighting(cfg.windows_dynamic_lighting)
+                        {
+                            Ok(()) => {
+                                {
+                                    let mut c = self.ctrl.config.lock();
+                                    c.windows_dynamic_lighting = cfg.windows_dynamic_lighting;
+                                    let _ = c.save();
+                                }
+                                if !cfg.windows_dynamic_lighting {
+                                    match self.ctrl.apply_aura() {
+                                        Ok(()) => {
+                                            self.aura_feedback.clear();
+                                            self.push_toast("Windows Dynamic Lighting -> OFF (Aura active)");
+                                        }
+                                        Err(e) => self.aura_feedback = e,
+                                    }
+                                } else {
+                                    self.aura_feedback.clear();
+                                    self.push_toast("Windows Dynamic Lighting -> ON");
+                                }
+                            }
+                            Err(e) => {
+                                self.aura_feedback = e;
+                            }
+                        }
                     }
                 });
             });

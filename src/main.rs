@@ -96,6 +96,11 @@ fn main() {
                 run_matrix_test(angle_override);
                 return;
             }
+            "--aura-test" | "aura-test" => {
+                attach_parent_console();
+                run_aura_test();
+                return;
+            }
             "--help" | "-h" => {
                 attach_parent_console();
                 println!(
@@ -106,6 +111,7 @@ fn main() {
                      g-helper-x3d --mode <m>          Set silent|balanced|turbo & exit\n  \
                      g-helper-x3d --wake-tv           Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
                      g-helper-x3d --matrix-test [deg] Send RYUO III 22x16 Align test frame & exit\n  \
+                     g-helper-x3d --aura-test         Probe & apply 0B05:19AF Aura RGB channels & exit\n  \
                      g-helper-x3d --info              Print live 9800X3D desktop diagnostics",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -215,6 +221,47 @@ fn run_cli_mode(name: &str) {
     println!("Set mode to {}", mode.label());
 }
 
+fn run_aura_test() {
+    let cfg = AppConfig::load();
+    let aura = AuraControl::detect();
+    let hdr = format!(
+        "Aura 0B05:19AF: connected={} fw='{}' channels=0..={}",
+        aura.is_connected(),
+        aura.fw_version,
+        aura.argb_channels
+    );
+    println!("{hdr}");
+    log_info!("{hdr}");
+    if !aura.is_connected() {
+        eprintln!("Aura USB HID (0B05:19AF) not detected.");
+        return;
+    }
+    match aura.apply(
+        cfg.aura_mode,
+        cfg.aura_speed,
+        cfg.aura_color,
+        cfg.aura_brightness_pct,
+    ) {
+        Ok(()) => {
+            let msg = format!(
+                "Aura test apply OK: {} ({}%) RGB({},{},{}) ch=0..={}",
+                cfg.aura_mode.label(),
+                cfg.aura_brightness_pct,
+                cfg.aura_color[0],
+                cfg.aura_color[1],
+                cfg.aura_color[2],
+                aura.argb_channels
+            );
+            println!("{msg}");
+            log_info!("{msg}");
+        }
+        Err(e) => {
+            eprintln!("Aura test apply FAILED: {e}");
+            log_info!("Aura test apply FAILED: {e}");
+        }
+    }
+}
+
 fn run_matrix_test(angle_override: Option<i32>) {
     let mut cfg = AppConfig::load().matrix;
     cfg.enabled = true;
@@ -306,7 +353,11 @@ fn run_diagnostics() {
     }
     println!(
         "Aura MB HID  : {}",
-        if aura.is_connected() { "Connected (0B05:19AF)" } else { "Not detected" }
+        if aura.is_connected() {
+            format!("Connected (0B05:19AF, fw='{}', ch=0..={})", aura.fw_version, aura.argb_channels)
+        } else {
+            "Not detected".to_string()
+        }
     );
     let mx = matrix.info();
     println!(

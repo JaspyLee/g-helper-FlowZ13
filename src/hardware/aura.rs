@@ -15,11 +15,15 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 pub const ASUS_VID: u16 = 0x0B05;
 pub const PID_AURA_MB: u16 = 0x19AF;
@@ -156,7 +160,7 @@ fn probe_hid_endpoint(path: &str) -> Option<HidEndpoint> {
     })
 }
 
-fn open_hid(path: &str, rw: bool) -> Option<HANDLE> {
+fn open_hid_flags(path: &str, rw: bool, overlapped: bool) -> Option<HANDLE> {
     let w: Vec<u16> = OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -166,6 +170,11 @@ fn open_hid(path: &str, rw: bool) -> Option<HANDLE> {
     } else {
         0
     };
+    let flags = if overlapped {
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
     let h = unsafe {
         CreateFileW(
             PCWSTR(w.as_ptr()),
@@ -173,7 +182,7 @@ fn open_hid(path: &str, rw: bool) -> Option<HANDLE> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            flags,
             None,
         )
     }
@@ -185,8 +194,81 @@ fn open_hid(path: &str, rw: bool) -> Option<HANDLE> {
     }
 }
 
+fn open_hid(path: &str, rw: bool) -> Option<HANDLE> {
+    open_hid_flags(path, rw, false)
+}
+
+fn query_aura_hid(path: &str, cmd: &[u8; 65]) -> Option<[u8; 65]> {
+    let h = open_hid_flags(path, true, true)?;
+    let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+
+    let mut out_ov = OVERLAPPED {
+        hEvent: ev,
+        ..Default::default()
+    };
+    let mut written = 0u32;
+    let w_ok = unsafe { WriteFile(h, Some(cmd), None, Some(&mut out_ov)) };
+    if w_ok.is_err() {
+        if unsafe { GetLastError() } != ERROR_IO_PENDING
+            || unsafe { WaitForSingleObject(ev, 200) } != WAIT_OBJECT_0
+        {
+            unsafe {
+                let _ = CancelIoEx(h, Some(&out_ov));
+                let _ = CloseHandle(ev);
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+        if unsafe { GetOverlappedResult(h, &out_ov, &mut written, false) }.is_err() {
+            unsafe {
+                let _ = CloseHandle(ev);
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+    }
+
+    let mut reply = [0u8; 65];
+    unsafe {
+        let _ = ResetEvent(ev);
+    }
+    let mut in_ov = OVERLAPPED {
+        hEvent: ev,
+        ..Default::default()
+    };
+    let mut read = 0u32;
+    let r_ok = unsafe { ReadFile(h, Some(&mut reply), None, Some(&mut in_ov)) };
+    if r_ok.is_err() {
+        if unsafe { GetLastError() } != ERROR_IO_PENDING
+            || unsafe { WaitForSingleObject(ev, 200) } != WAIT_OBJECT_0
+        {
+            unsafe {
+                let _ = CancelIoEx(h, Some(&in_ov));
+                let _ = CloseHandle(ev);
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+        if unsafe { GetOverlappedResult(h, &in_ov, &mut read, false) }.is_err() {
+            unsafe {
+                let _ = CloseHandle(ev);
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(ev);
+        let _ = CloseHandle(h);
+    }
+    Some(reply)
+}
+
 pub struct AuraControl {
     endpoint: Option<HidEndpoint>,
+    pub fw_version: String,
+    pub argb_channels: u8,
 }
 
 impl AuraControl {
@@ -197,16 +279,56 @@ impl AuraControl {
             .find(|e| e.usage_page >= 0xFF00 && e.output_len >= 65)
             .or_else(|| enumerate_asus_hid(Some(PID_AURA_MB)).into_iter().find(|e| e.output_len >= 65));
 
+        let mut fw_version = String::new();
+        let mut argb_channels = 3u8;
+
         if let Some(ref ep) = endpoint {
-            crate::log_info!(
-                "ASUS Aura USB Controller detected (0B05:19AF, out={}B, usage=0x{:04X})",
-                ep.output_len,
-                ep.usage_page
-            );
+            let mut pkt_fw = [0u8; 65];
+            pkt_fw[0] = 0xEC;
+            pkt_fw[1] = 0x82;
+            if let Some(r) = query_aura_hid(&ep.path, &pkt_fw) {
+                let end = r[2..18].iter().position(|&b| b == 0).unwrap_or(16);
+                fw_version = String::from_utf8_lossy(&r[2..2 + end]).trim().to_string();
+            }
+
+            let mut pkt_cfg = [0u8; 65];
+            pkt_cfg[0] = 0xEC;
+            pkt_cfg[1] = 0xB0;
+            if let Some(r) = query_aura_hid(&ep.path, &pkt_cfg) {
+                // Config table byte 0x1F (offset 33) or byte 0x1E (offset 32) often holds ARGB header count;
+                // clamp safely to 1..=4 with default 3 so all B650E-I ADD_GEN2 channels are covered.
+                let raw_cnt = r[5].max(r[7]);
+                if (1..=4).contains(&raw_cnt) {
+                    argb_channels = raw_cnt.max(3);
+                }
+                crate::log_info!(
+                    "Aura 0B05:19AF fw='{}' cfg={:02X} {:02X} {:02X} {:02X} {:02X} {:02X} (channels=0..={})",
+                    fw_version,
+                    r[2],
+                    r[3],
+                    r[4],
+                    r[5],
+                    r[6],
+                    r[7],
+                    argb_channels
+                );
+            } else {
+                crate::log_info!(
+                    "ASUS Aura USB Controller detected (0B05:19AF, out={}B, usage=0x{:04X}, fw='{}', channels=0..={})",
+                    ep.output_len,
+                    ep.usage_page,
+                    fw_version,
+                    argb_channels
+                );
+            }
         } else {
             crate::log_info!("ASUS Aura USB Controller (0B05:19AF) not detected");
         }
-        Self { endpoint }
+        Self {
+            endpoint,
+            fw_version,
+            argb_channels,
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -226,7 +348,7 @@ impl AuraControl {
         let h = open_hid(&ep.path, true)
             .ok_or_else(|| "Could not open Aura USB HID (close LightingService/Armoury Crate or run Admin)".to_string())?;
 
-        let packets = build_aura_ec_packets(mode, speed, color, brightness_pct);
+        let packets = build_aura_ec_packets(mode, speed, color, brightness_pct, self.argb_channels);
         let mut written = 0u32;
         for pkt in &packets {
             let len = ep.output_len.min(pkt.len() as u16) as u32;
@@ -237,29 +359,35 @@ impl AuraControl {
                 }
                 return Err("HID WriteFile to Aura 0B05:19AF failed".into());
             }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         unsafe {
             let _ = CloseHandle(h);
         }
         crate::log_info!(
-            "Aura 0B05:19AF -> {} ({}%) RGB({},{},{})",
+            "Aura 0B05:19AF -> {} ({}%) RGB({},{},{}) ch=0..={}",
             mode.label(),
             brightness_pct,
             color[0],
             color[1],
-            color[2]
+            color[2],
+            self.argb_channels
         );
         Ok(())
     }
 }
 
-/// Builds ASUS Aura USB `0xEC` 65-byte HID packets (Effect Setup `0x35`, Color `0x36`, Commit `0x3F`).
+/// Builds ASUS Aura USB `0xEC` 65-byte HID packets:
+/// - Effect Setup (`0x35`) for fixed channel `0` + Addressable Gen 2 channels `1..=argb_channels`
+/// - Color (`0x36`, `mask_lo=0xFF`, `mask_hi=0xFF`, `state=0x00`, 16 RGB triplets)
+/// - Commit (`0x3F 0x55`)
 pub fn build_aura_ec_packets(
     mode: AuraMode,
     speed: AuraSpeed,
     color: [u8; 3],
     brightness_pct: u8,
-) -> [[u8; 65]; 3] {
+    argb_channels: u8,
+) -> Vec<[u8; 65]> {
     let scale = (brightness_pct.min(100) as f32) / 100.0;
     let r = ((color[0] as f32) * scale).round() as u8;
     let g = ((color[1] as f32) * scale).round() as u8;
@@ -273,26 +401,33 @@ pub fn build_aura_ec_packets(
         AuraMode::Rainbow => 0x05,
         AuraMode::Strobe => 0x03,
     };
-
-    // 1. Effect mode packet (0xEC, 0x35, channel=0x00, 0x00, 0x00, mode)
-    let mut p_mode = [0u8; 65];
-    p_mode[0] = 0xEC;
-    p_mode[1] = 0x35;
-    p_mode[2] = 0x00;
-    p_mode[5] = aura_mode_byte;
-    p_mode[6] = match speed {
+    let speed_byte = match speed {
         AuraSpeed::Slow => 0x02,
         AuraSpeed::Normal => 0x01,
         AuraSpeed::Fast => 0x00,
     };
 
-    // 2. Color data packet (0xEC, 0x36, zone/mask, ... RGB triplets)
+    let ch_max = argb_channels.clamp(1, 4);
+    let mut out = Vec::with_capacity(ch_max as usize + 3);
+
+    // 1. Effect mode packets (0xEC, 0x35, channel, 0x00, 0x00, mode, speed)
+    for ch in 0..=ch_max {
+        let mut p_mode = [0u8; 65];
+        p_mode[0] = 0xEC;
+        p_mode[1] = 0x35;
+        p_mode[2] = ch;
+        p_mode[5] = aura_mode_byte;
+        p_mode[6] = speed_byte;
+        out.push(p_mode);
+    }
+
+    // 2. Color data packet (0xEC, 0x36, mask_lo=0xFF, mask_hi=0xFF, state=0x00, 16x RGB)
     let mut p_color = [0u8; 65];
     p_color[0] = 0xEC;
     p_color[1] = 0x36;
-    p_color[2] = 0x00;
-    p_color[3] = 0x00;
-    p_color[4] = 0xFF;
+    p_color[2] = 0xFF;
+    p_color[3] = 0xFF;
+    p_color[4] = 0x00;
     for slot in 0..16 {
         let off = 5 + slot * 3;
         if off + 2 < 65 {
@@ -301,14 +436,16 @@ pub fn build_aura_ec_packets(
             p_color[off + 2] = b;
         }
     }
+    out.push(p_color);
 
     // 3. Commit packet (0xEC, 0x3F, 0x55)
     let mut p_commit = [0u8; 65];
     p_commit[0] = 0xEC;
     p_commit[1] = 0x3F;
     p_commit[2] = 0x55;
+    out.push(p_commit);
 
-    [p_mode, p_color, p_commit]
+    out
 }
 
 #[cfg(test)]
@@ -317,17 +454,25 @@ mod tests {
 
     #[test]
     fn aura_ec_packet_encoding() {
-        let pkts = build_aura_ec_packets(AuraMode::Static, AuraSpeed::Normal, [200, 100, 50], 50);
-        assert_eq!(pkts[0][0], 0xEC);
-        assert_eq!(pkts[0][1], 0x35);
-        assert_eq!(pkts[0][5], 0x01); // Static
-        assert_eq!(pkts[1][0], 0xEC);
-        assert_eq!(pkts[1][1], 0x36);
-        assert_eq!(pkts[1][5], 100); // 50% of 200
-        assert_eq!(pkts[1][6], 50);  // 50% of 100
-        assert_eq!(pkts[1][7], 25);  // 50% of 50
-        assert_eq!(pkts[2][0], 0xEC);
-        assert_eq!(pkts[2][1], 0x3F);
-        assert_eq!(pkts[2][2], 0x55);
+        let pkts = build_aura_ec_packets(AuraMode::Static, AuraSpeed::Normal, [200, 100, 50], 50, 3);
+        // 4 channel mode packets (ch 0..=3) + 1 color packet + 1 commit packet = 6
+        assert_eq!(pkts.len(), 6);
+        for ch in 0..=3 {
+            assert_eq!(pkts[ch][0], 0xEC);
+            assert_eq!(pkts[ch][1], 0x35);
+            assert_eq!(pkts[ch][2], ch as u8);
+            assert_eq!(pkts[ch][5], 0x01); // Static
+        }
+        assert_eq!(pkts[4][0], 0xEC);
+        assert_eq!(pkts[4][1], 0x36);
+        assert_eq!(pkts[4][2], 0xFF); // mask_lo
+        assert_eq!(pkts[4][3], 0xFF); // mask_hi
+        assert_eq!(pkts[4][4], 0x00); // S0 active
+        assert_eq!(pkts[4][5], 100);  // 50% of 200
+        assert_eq!(pkts[4][6], 50);   // 50% of 100
+        assert_eq!(pkts[4][7], 25);   // 50% of 50
+        assert_eq!(pkts[5][0], 0xEC);
+        assert_eq!(pkts[5][1], 0x3F);
+        assert_eq!(pkts[5][2], 0x55);
     }
 }
