@@ -388,23 +388,36 @@ pub fn build_aura_ec_packets(
     brightness_pct: u8,
     argb_channels: u8,
 ) -> Vec<[u8; 65]> {
-    let scale = (brightness_pct.min(100) as f32) / 100.0;
+    let is_off = mode == AuraMode::Off || brightness_pct == 0;
+    let scale = if is_off {
+        0.0
+    } else {
+        (brightness_pct.min(100) as f32) / 100.0
+    };
     let r = ((color[0] as f32) * scale).round() as u8;
     let g = ((color[1] as f32) * scale).round() as u8;
     let b = ((color[2] as f32) * scale).round() as u8;
 
-    let aura_mode_byte = match mode {
-        AuraMode::Off => 0x00,
-        AuraMode::Static => 0x01,
-        AuraMode::Breathe => 0x02,
-        AuraMode::ColorCycle => 0x04,
-        AuraMode::Rainbow => 0x05,
-        AuraMode::Strobe => 0x03,
+    let aura_mode_byte = if is_off {
+        0x00
+    } else {
+        match mode {
+            AuraMode::Off => 0x00,
+            AuraMode::Static => 0x01,
+            AuraMode::Breathe => 0x02,
+            AuraMode::ColorCycle => 0x04,
+            AuraMode::Rainbow => 0x05,
+            AuraMode::Strobe => 0x03,
+        }
     };
-    let speed_byte = match speed {
-        AuraSpeed::Slow => 0x02,
-        AuraSpeed::Normal => 0x01,
-        AuraSpeed::Fast => 0x00,
+    let speed_byte = if is_off {
+        0x00
+    } else {
+        match speed {
+            AuraSpeed::Slow => 0x02,
+            AuraSpeed::Normal => 0x01,
+            AuraSpeed::Fast => 0x00,
+        }
     };
 
     let ch_max = argb_channels.clamp(1, 4);
@@ -474,5 +487,18 @@ mod tests {
         assert_eq!(pkts[5][0], 0xEC);
         assert_eq!(pkts[5][1], 0x3F);
         assert_eq!(pkts[5][2], 0x55);
+    }
+
+    #[test]
+    fn aura_off_and_zero_brightness_zero_all_channels() {
+        for (mode, br) in [(AuraMode::Off, 80), (AuraMode::Rainbow, 0)] {
+            let pkts = build_aura_ec_packets(mode, AuraSpeed::Fast, [255, 128, 64], br, 3);
+            assert_eq!(pkts.len(), 6);
+            for ch in 0..=3 {
+                assert_eq!(pkts[ch][5], 0x00);
+                assert_eq!(pkts[ch][6], 0x00);
+            }
+            assert_eq!(&pkts[4][5..11], &[0, 0, 0, 0, 0, 0]);
+        }
     }
 }
