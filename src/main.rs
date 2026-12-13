@@ -224,20 +224,36 @@ fn run_matrix_test(angle_override: Option<i32>) {
     }
     let matrix = MatrixControl::detect();
     let info = matrix.info();
-    println!(
+    let hdr = format!(
         "RYUO III Matrix: HID={} WinUSB={} angle={}°",
         info.hid_detected, info.winusb_detected, cfg.rotation_deg
     );
+    println!("{hdr}");
+    log_info!("{hdr}");
     if !matrix.is_ready() {
-        eprintln!("Matrix hardware not ready (missing HID or WinUSB endpoint).");
+        let msg = "Matrix hardware not ready (missing HID or WinUSB endpoint).";
+        eprintln!("{msg}");
+        log_info!("{msg}");
         return;
     }
     let mut renderer = MatrixRenderer::new();
     let grid = renderer.render_grid(&cfg, &hardware::sensors::SensorSnapshot::default());
     let leds = grid_to_leds(&grid);
-    match matrix.send_frame(&leds) {
-        Ok(()) => println!("Sent AlignCalibration frame OK (255 LEDs, 768 bytes)."),
-        Err(e) => eprintln!("Matrix send_frame failed: {e}"),
+    for i in 1..=5 {
+        match matrix.send_frame(&leds) {
+            Ok(()) => {
+                let msg = format!("Matrix test frame {i}/5 OK (255 LEDs, 768 bytes)");
+                println!("{msg}");
+                log_info!("{msg}");
+            }
+            Err(e) => {
+                let msg = format!("Matrix test frame {i}/5 FAILED: {e}");
+                eprintln!("{msg}");
+                log_info!("{msg}");
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 

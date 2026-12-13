@@ -37,7 +37,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -343,7 +343,8 @@ fn open_overlapped_device(path: &str) -> Result<HANDLE, u32> {
 
 struct MatrixSession {
     hid_handle: HANDLE,
-    hid_event: HANDLE,
+    hid_write_event: HANDLE,
+    hid_read_event: HANDLE,
     usb_handle: HANDLE,
     winusb_handle: *mut c_void,
     bulk_out_pipe: u8,
@@ -372,28 +373,37 @@ impl MatrixSession {
             }
             self.hid_handle = INVALID_HANDLE_VALUE;
         }
-        if !self.hid_event.is_invalid() {
+        if !self.hid_write_event.is_invalid() {
             unsafe {
-                let _ = CloseHandle(self.hid_event);
+                let _ = CloseHandle(self.hid_write_event);
             }
-            self.hid_event = INVALID_HANDLE_VALUE;
+            self.hid_write_event = INVALID_HANDLE_VALUE;
+        }
+        if !self.hid_read_event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.hid_read_event);
+            }
+            self.hid_read_event = INVALID_HANDLE_VALUE;
         }
         self.initialized = false;
     }
 
     fn write_hid_65(&self, pkt: &[u8; 65]) -> Result<(), String> {
+        unsafe {
+            let _ = ResetEvent(self.hid_write_event);
+        }
         let mut ov = OVERLAPPED {
-            hEvent: self.hid_event,
+            hEvent: self.hid_write_event,
             ..Default::default()
         };
         let mut written = 0u32;
-        let ok = unsafe { WriteFile(self.hid_handle, Some(pkt), Some(&mut written), Some(&mut ov)) };
+        let ok = unsafe { WriteFile(self.hid_handle, Some(pkt), None, Some(&mut ov)) };
         if ok.is_err() {
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 return Err(format!("HID write error (0x{:08X})", err.0));
             }
-            let wait = unsafe { WaitForSingleObject(self.hid_event, 200) };
+            let wait = unsafe { WaitForSingleObject(self.hid_write_event, 250) };
             if wait != WAIT_OBJECT_0 {
                 unsafe {
                     let _ = CancelIoEx(self.hid_handle, Some(&ov));
@@ -407,19 +417,22 @@ impl MatrixSession {
     }
 
     fn read_hid_65_timeout(&self, timeout_ms: u32) -> Result<[u8; 65], String> {
+        unsafe {
+            let _ = ResetEvent(self.hid_read_event);
+        }
         let mut buf = [0u8; 65];
         let mut ov = OVERLAPPED {
-            hEvent: self.hid_event,
+            hEvent: self.hid_read_event,
             ..Default::default()
         };
         let mut read = 0u32;
-        let ok = unsafe { ReadFile(self.hid_handle, Some(&mut buf), Some(&mut read), Some(&mut ov)) };
+        let ok = unsafe { ReadFile(self.hid_handle, Some(&mut buf), None, Some(&mut ov)) };
         if ok.is_err() {
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 return Err(format!("HID read error (0x{:08X})", err.0));
             }
-            let wait = unsafe { WaitForSingleObject(self.hid_event, timeout_ms) };
+            let wait = unsafe { WaitForSingleObject(self.hid_read_event, timeout_ms) };
             if wait != WAIT_OBJECT_0 {
                 unsafe {
                     let _ = CancelIoEx(self.hid_handle, Some(&ov));
@@ -430,6 +443,39 @@ impl MatrixSession {
                 .map_err(|e| format!("HID read overlapped failed: {e}"))?;
         }
         Ok(buf)
+    }
+
+    fn do_hid_command(&self, pkt: &[u8; 65], timeout_ms: u32) -> Result<[u8; 65], String> {
+        self.write_hid_65(pkt)?;
+        let cmd = pkt[1];
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut last_seen: Option<[u8; 65]> = None;
+
+        for _ in 0..5 {
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            if rem == 0 {
+                break;
+            }
+            match self.read_hid_65_timeout(rem.min(150)) {
+                Ok(reply) => {
+                    if reply[1] == cmd || (reply[1] | 0x80) == cmd {
+                        return Ok(reply);
+                    }
+                    last_seen = Some(reply);
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(r) = last_seen {
+            Err(format!(
+                "HID cmd 0x{cmd:02X} ACK mismatch (got {:02X} {:02X} {:02X})",
+                r[0], r[1], r[2]
+            ))
+        } else {
+            Err(format!("HID cmd 0x{cmd:02X} ACK timeout"))
+        }
     }
 }
 
@@ -537,13 +583,24 @@ impl MatrixControl {
             msg
         })?;
 
-        let hid_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+        let hid_write_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
             Ok(ev) => ev,
             Err(e) => {
                 unsafe {
                     let _ = CloseHandle(hid_handle);
                 }
-                return Err(format!("CreateEventW failed: {e}"));
+                return Err(format!("CreateEventW(write) failed: {e}"));
+            }
+        };
+
+        let hid_read_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(ev) => ev,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(hid_write_event);
+                    let _ = CloseHandle(hid_handle);
+                }
+                return Err(format!("CreateEventW(read) failed: {e}"));
             }
         };
 
@@ -551,7 +608,8 @@ impl MatrixControl {
             Ok(h) => h,
             Err(code) => {
                 unsafe {
-                    let _ = CloseHandle(hid_event);
+                    let _ = CloseHandle(hid_read_event);
+                    let _ = CloseHandle(hid_write_event);
                     let _ = CloseHandle(hid_handle);
                 }
                 let (msg, denied) = Self::format_open_error(code, "WinUSB");
@@ -567,7 +625,8 @@ impl MatrixControl {
             let code = unsafe { GetLastError().0 };
             unsafe {
                 let _ = CloseHandle(usb_handle);
-                let _ = CloseHandle(hid_event);
+                let _ = CloseHandle(hid_read_event);
+                let _ = CloseHandle(hid_write_event);
                 let _ = CloseHandle(hid_handle);
             }
             let msg = format!("WinUsb_Initialize failed (err 0x{code:08X})");
@@ -593,7 +652,8 @@ impl MatrixControl {
             unsafe {
                 let _ = (api.free)(winusb_handle);
                 let _ = CloseHandle(usb_handle);
-                let _ = CloseHandle(hid_event);
+                let _ = CloseHandle(hid_read_event);
+                let _ = CloseHandle(hid_write_event);
                 let _ = CloseHandle(hid_handle);
             }
             let msg = "WinUSB Bulk OUT pipe not found".to_string();
@@ -603,37 +663,36 @@ impl MatrixControl {
 
         let mut sess = MatrixSession {
             hid_handle,
-            hid_event,
+            hid_write_event,
+            hid_read_event,
             usb_handle,
             winusb_handle,
             bulk_out_pipe,
             initialized: false,
         };
 
-        // 1. Switch Matrix LED mode (0xEC 0x42 0x01 0x00 0x00)
+        // 1. Optional info query (0xEC 0xC1) matching S452Mx::getMatrixLEDInfo
+        let mut pkt_info = [0u8; 65];
+        pkt_info[0] = 0xEC;
+        pkt_info[1] = 0xC1;
+        if let Ok(info_ack) = sess.do_hid_command(&pkt_info, 200) {
+            crate::log_info!(
+                "RYUO III 0xC1 info: {:02X} {:02X} {:02X} {:02X} {:02X}",
+                info_ack[0], info_ack[1], info_ack[2], info_ack[3], info_ack[4]
+            );
+        }
+
+        // 2. Switch Matrix LED mode (0xEC 0x42 0x01 0x00 0x00)
         let mut pkt_mode = [0u8; 65];
         pkt_mode[0] = 0xEC;
         pkt_mode[1] = 0x42;
         pkt_mode[2] = 0x01;
-        if let Err(e) = sess.write_hid_65(&pkt_mode) {
+        if let Err(e) = sess.do_hid_command(&pkt_mode, 250) {
+            crate::log_info!("RYUO III 0x42 mode switch: {e}");
             sess.close(api);
             self.state.lock().last_error = Some(e.clone());
             return Err(e);
         }
-        let _ = sess.read_hid_65_timeout(120);
-
-        // 2. Enable file/frame transfer (0xEC 0x7F 0x04, payload_size = 768 LE)
-        let mut pkt_xfer = [0u8; 65];
-        pkt_xfer[0] = 0xEC;
-        pkt_xfer[1] = 0x7F;
-        pkt_xfer[2] = 0x04;
-        pkt_xfer[3..7].copy_from_slice(&(MATRIX_PAYLOAD_BYTES as u32).to_le_bytes());
-        if let Err(e) = sess.write_hid_65(&pkt_xfer) {
-            sess.close(api);
-            self.state.lock().last_error = Some(e.clone());
-            return Err(e);
-        }
-        let _ = sess.read_hid_65_timeout(120);
 
         sess.initialized = true;
         *guard = Some(sess);
@@ -658,6 +717,20 @@ impl MatrixControl {
             return Err("Matrix session closed".to_string());
         };
 
+        // Arm MCU WinUSB receiver before EVERY frame (setEnableFileTransfer: 0xEC 0x7F 0x04, 768 LE)
+        let mut pkt_xfer = [0u8; 65];
+        pkt_xfer[0] = 0xEC;
+        pkt_xfer[1] = 0x7F;
+        pkt_xfer[2] = 0x04;
+        pkt_xfer[3..7].copy_from_slice(&(MATRIX_PAYLOAD_BYTES as u32).to_le_bytes());
+        if let Err(e) = sess.do_hid_command(&pkt_xfer, 250) {
+            crate::log_info!("RYUO III 0x7F arm failed: {e}");
+            sess.close(api);
+            *guard = None;
+            self.state.lock().last_error = Some(e.clone());
+            return Err(e);
+        }
+
         let mut transferred = 0u32;
         let ok = unsafe {
             (api.write_pipe)(
@@ -674,35 +747,48 @@ impl MatrixControl {
             sess.close(api);
             *guard = None;
             let msg = format!("WinUsb_WritePipe failed (err 0x{code:08X}, sent {transferred})");
+            crate::log_info!("{msg}");
             self.state.lock().last_error = Some(msg.clone());
             return Err(msg);
         }
 
-        match sess.read_hid_65_timeout(350) {
-            Ok(ack) if ack[0] == 0xEE && ack[1] == 0x40 && ack[2] == 0x00 => {
-                let mut st = self.state.lock();
-                st.frames_sent = st.frames_sent.saturating_add(1);
-                st.last_error = None;
-                st.access_denied = false;
-                Ok(())
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut last_seen: Option<[u8; 65]> = None;
+        for _ in 0..4 {
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            if rem == 0 {
+                break;
             }
-            Ok(ack) => {
-                // Non-fatal unexpected ACK code; keep session alive unless transfers fail.
-                let mut st = self.state.lock();
-                st.frames_sent = st.frames_sent.saturating_add(1);
-                st.last_error = Some(format!(
-                    "Unexpected ACK {:02X} {:02X} {:02X}",
-                    ack[0], ack[1], ack[2]
-                ));
-                Ok(())
-            }
-            Err(e) => {
-                sess.close(api);
-                *guard = None;
-                self.state.lock().last_error = Some(e.clone());
-                Err(e)
+            match sess.read_hid_65_timeout(rem.min(200)) {
+                Ok(ack) if ack[0] == 0xEE && ack[1] == 0x40 && ack[2] == 0x00 => {
+                    let mut st = self.state.lock();
+                    st.frames_sent = st.frames_sent.saturating_add(1);
+                    st.last_error = None;
+                    st.access_denied = false;
+                    return Ok(());
+                }
+                Ok(ack) => {
+                    last_seen = Some(ack);
+                }
+                Err(_) => break,
             }
         }
+
+        let msg = if let Some(ack) = last_seen {
+            format!(
+                "Unexpected bulk ACK {:02X} {:02X} {:02X}",
+                ack[0], ack[1], ack[2]
+            )
+        } else {
+            "HID bulk ACK timeout".to_string()
+        };
+        crate::log_info!("RYUO III send_frame: {msg}");
+        sess.close(api);
+        *guard = None;
+        self.state.lock().last_error = Some(msg.clone());
+        Err(msg)
     }
 
     pub fn send_blackout(&self) {
