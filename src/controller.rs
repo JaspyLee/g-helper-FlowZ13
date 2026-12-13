@@ -16,19 +16,16 @@ use crate::hardware::updates::{self, UpdatesSnapshot};
 use crate::hardware::webos;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW,
-    PostThreadMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_QUIT,
+    BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, PostMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_QUIT,
 };
 
 pub const WINDOW_TITLE: &str = "G-Helper X3D";
@@ -85,13 +82,24 @@ impl Controller {
             is_admin
         );
 
-        let ryzen = Arc::new(RyzenControl::new());
-        let mobo = Arc::new(MoboControl::new());
-        let gpu = Arc::new(GpuControl::new());
+        // Initialize Platform.dll & COM/WMI on a dedicated worker thread so COM MTA
+        // never gets bound to the Win32 GUI main thread (which requires STA for winit/OleInitialize).
+        let (ryzen, mobo, gpu, sensors_snap) = std::thread::Builder::new()
+            .name("hw-init".into())
+            .spawn(|| {
+                let ryzen = Arc::new(RyzenControl::new());
+                let mobo = Arc::new(MoboControl::new());
+                let gpu = Arc::new(GpuControl::new());
+                let snap = sensors::read_sensors(&ryzen, &mobo, &gpu);
+                (ryzen, mobo, gpu, snap)
+            })
+            .expect("spawn hw-init")
+            .join()
+            .expect("hw-init panicked");
         let aura = Arc::new(AuraControl::detect());
         let aio = Arc::new(AioControl::detect());
         let config = Arc::new(Mutex::new(AppConfig::load()));
-        let sensors_snap = Arc::new(Mutex::new(sensors::read_sensors(&ryzen, &mobo, &gpu)));
+        let sensors_snap = Arc::new(Mutex::new(sensors_snap));
         let display_info = Arc::new(Mutex::new(display::find_primary_display()));
         let services_cache = Arc::new(Mutex::new(services::query_asus_services(true)));
 
@@ -642,12 +650,38 @@ impl Controller {
         if cached != 0 {
             return Some(HWND(cached as *mut core::ffi::c_void));
         }
-        let wide: Vec<u16> = OsStr::new(WINDOW_TITLE)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }.ok()?;
-        if !found.is_invalid() && !found.0.is_null() {
+
+        struct SearchState {
+            target_pid: u32,
+            found: Option<HWND>,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != state.target_pid {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 128];
+            let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title == WINDOW_TITLE {
+                    state.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut state = SearchState {
+            target_pid: unsafe { GetCurrentProcessId() },
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM((&mut state as *mut SearchState) as isize));
+        }
+        if let Some(found) = state.found {
             self.hwnd.store(found.0 as isize, Ordering::Relaxed);
             return Some(found);
         }

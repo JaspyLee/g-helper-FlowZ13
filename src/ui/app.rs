@@ -12,7 +12,8 @@ use crate::hardware::tv_wake::{self, TvWakeTrigger};
 use crate::hardware::updates::{self, HardwareUpdateItem, UpdateStatus};
 use crate::logger;
 use crate::ui::fan_chart::fan_curve_editor;
-use egui::{Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2, ViewportCommand};
+use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Shape, Stroke, Ui, Vec2, ViewportCommand};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,13 +42,15 @@ pub struct GHelperApp {
     aura_feedback: String,
     service_feedback: String,
     updates_only_new: bool,
+    update_section_open: HashMap<String, bool>,
     theme_applied: Option<bool>,
     snapped_once: bool,
+    relaunch_pending: bool,
     startup_hide_frames: u8,
 }
 
 impl GHelperApp {
-    pub fn new(ctrl: Arc<Controller>, start_minimized: bool) -> Self {
+    pub fn new(ctrl: Arc<Controller>, start_minimized: bool, is_relaunch: bool) -> Self {
         Self {
             ctrl,
             tab: Tab::Control,
@@ -57,8 +60,10 @@ impl GHelperApp {
             aura_feedback: String::new(),
             service_feedback: String::new(),
             updates_only_new: false,
+            update_section_open: HashMap::new(),
             theme_applied: None,
             snapped_once: false,
+            relaunch_pending: is_relaunch,
             startup_hide_frames: if start_minimized { 2 } else { 0 },
         }
     }
@@ -1561,6 +1566,82 @@ impl GHelperApp {
         });
     }
 
+    fn draw_collapsible_subheading(
+        ui: &mut Ui,
+        id_key: &str,
+        title: &str,
+        count: usize,
+        new_count: usize,
+        accent: Color32,
+        default_open: bool,
+        state: &mut HashMap<String, bool>,
+    ) -> bool {
+        let mut open = *state.entry(id_key.to_string()).or_insert(default_open);
+
+        let desired_w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, 22.0), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        if resp.hovered() {
+            let hover_bg = if ui.visuals().dark_mode {
+                Color32::from_rgb(38, 42, 54)
+            } else {
+                Color32::from_rgb(232, 236, 244)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(4), hover_bg);
+        }
+
+        // Left-pointing triangle (◀) when collapsed, down-pointing triangle (▼) when open
+        let arrow_col = if resp.hovered() { accent } else { ui.visuals().text_color() };
+        let cx = rect.right() - 11.0;
+        let cy = rect.center().y;
+        let pts = if open {
+            // ▼ pointing down
+            vec![
+                Pos2::new(cx - 4.5, cy - 2.5),
+                Pos2::new(cx + 4.5, cy - 2.5),
+                Pos2::new(cx, cy + 3.5),
+            ]
+        } else {
+            // ◀ pointing left
+            vec![
+                Pos2::new(cx - 3.5, cy),
+                Pos2::new(cx + 2.5, cy - 4.5),
+                Pos2::new(cx + 2.5, cy + 4.5),
+            ]
+        };
+        ui.painter().add(Shape::convex_polygon(pts, arrow_col, Stroke::NONE));
+
+        let label = format!("{title} ({count})");
+        let title_galley = ui.painter().layout_no_wrap(
+            label,
+            FontId::proportional(12.5),
+            accent,
+        );
+        let text_pos = Pos2::new(rect.left() + 4.0, rect.center().y - title_galley.size().y * 0.5);
+        let title_w = title_galley.size().x;
+        ui.painter().galley(text_pos, title_galley, accent);
+
+        if new_count > 0 {
+            let badge_galley = ui.painter().layout_no_wrap(
+                format!("{new_count} new"),
+                FontId::proportional(11.0),
+                ROG_RED,
+            );
+            let badge_pos = Pos2::new(
+                text_pos.x + title_w + 8.0,
+                rect.center().y - badge_galley.size().y * 0.5,
+            );
+            ui.painter().galley(badge_pos, badge_galley, ROG_RED);
+        }
+
+        if resp.clicked() {
+            open = !open;
+            state.insert(id_key.to_string(), open);
+        }
+        open
+    }
+
     fn draw_updates_tab(&mut self, ui: &mut Ui) {
         let snap = self.ctrl.updates_snapshot.lock().clone();
         let loading = self.ctrl.updates_loading.load(Ordering::Relaxed);
@@ -1574,6 +1655,34 @@ impl GHelperApp {
                 &self.ctrl.sys_info.model,
             )
         };
+
+        let visible_bios: Vec<&HardwareUpdateItem> = snap
+            .bios_items
+            .iter()
+            .filter(|u| u.status != UpdateStatus::Hidden)
+            .filter(|u| !self.updates_only_new || u.status == UpdateStatus::UpdateAvailable)
+            .collect();
+
+        let visible_drivers: Vec<&HardwareUpdateItem> = snap
+            .driver_items
+            .iter()
+            .filter(|u| u.status != UpdateStatus::Hidden)
+            .filter(|u| !self.updates_only_new || u.status == UpdateStatus::UpdateAvailable)
+            .collect();
+
+        let mut driver_groups: Vec<(String, Vec<&HardwareUpdateItem>)> = Vec::new();
+        for item in visible_drivers {
+            let cat = if item.category.is_empty() {
+                "Other".to_string()
+            } else {
+                item.category.clone()
+            };
+            if let Some(group) = driver_groups.iter_mut().find(|(c, _)| *c == cat) {
+                group.1.push(item);
+            } else {
+                driver_groups.push((cat, vec![item]));
+            }
+        }
 
         // 1. Hardware Updates Header & Legend
         Self::section_card(ui, |ui| {
@@ -1624,12 +1733,27 @@ impl GHelperApp {
             });
 
             ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.colored_label(ROG_RED, RichText::new("● New update").small());
                 ui.separator();
                 ui.colored_label(ROG_GREEN, RichText::new("• Up to date").small());
                 ui.separator();
-                ui.weak(RichText::new("○ Not installed / Unknown").small());
+                ui.weak(RichText::new("○ Unknown").small());
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Collapse All").clicked() {
+                        self.update_section_open.insert("__bios__".into(), false);
+                        for (cat, _) in &driver_groups {
+                            self.update_section_open.insert(cat.clone(), false);
+                        }
+                    }
+                    if ui.small_button("Expand All").clicked() {
+                        self.update_section_open.insert("__bios__".into(), true);
+                        for (cat, _) in &driver_groups {
+                            self.update_section_open.insert(cat.clone(), true);
+                        }
+                    }
+                });
             });
 
             if let Some(ref err) = snap.last_error {
@@ -1640,64 +1764,78 @@ impl GHelperApp {
 
         ui.add_space(6.0);
 
-        // 2. BIOS & Firmware Section
-        let visible_bios: Vec<&HardwareUpdateItem> = snap
-            .bios_items
-            .iter()
-            .filter(|u| u.status != UpdateStatus::Hidden)
-            .filter(|u| !self.updates_only_new || u.status == UpdateStatus::UpdateAvailable)
-            .collect();
-
+        // 2. BIOS & Firmware Section (collapsible)
         Self::section_card(ui, |ui| {
-            ui.strong("BIOS & Firmware");
-            ui.add_space(2.0);
-            if loading && !snap.loaded {
-                ui.weak("Loading BIOS releases from ASUS...");
-            } else if visible_bios.is_empty() {
-                ui.weak(if self.updates_only_new {
-                    "BIOS & firmware are up to date."
+            let bios_new = visible_bios
+                .iter()
+                .filter(|u| u.status == UpdateStatus::UpdateAvailable)
+                .count();
+            let bios_open = Self::draw_collapsible_subheading(
+                ui,
+                "__bios__",
+                "BIOS & Firmware",
+                visible_bios.len(),
+                bios_new,
+                ui.visuals().strong_text_color(),
+                bios_new > 0 || !snap.loaded,
+                &mut self.update_section_open,
+            );
+            if bios_open {
+                ui.add_space(2.0);
+                if loading && !snap.loaded {
+                    ui.weak("Loading BIOS releases from ASUS...");
+                } else if visible_bios.is_empty() {
+                    ui.weak(if self.updates_only_new {
+                        "BIOS & firmware are up to date."
+                    } else {
+                        "No BIOS packages returned for this model."
+                    });
                 } else {
-                    "No BIOS packages returned for this model."
-                });
-            } else {
-                for item in visible_bios {
-                    Self::draw_update_row(ui, item);
+                    for item in visible_bios {
+                        Self::draw_update_row(ui, item);
+                    }
                 }
             }
         });
 
         ui.add_space(6.0);
 
-        // 3. Drivers & Software Section (grouped by ASUS category)
-        let visible_drivers: Vec<&HardwareUpdateItem> = snap
-            .driver_items
-            .iter()
-            .filter(|u| u.status != UpdateStatus::Hidden)
-            .filter(|u| !self.updates_only_new || u.status == UpdateStatus::UpdateAvailable)
-            .collect();
-
+        // 3. Drivers & Software Section (collapsible per category subheading)
         Self::section_card(ui, |ui| {
             ui.strong("Drivers & Software");
             ui.add_space(2.0);
             if loading && !snap.loaded {
-                ui.weak("Scanning installed Windows PnP drivers & ASUS packages...");
-            } else if visible_drivers.is_empty() {
+                ui.weak("Scanning installed Windows PnP drivers, registry & vendor directories...");
+            } else if driver_groups.is_empty() {
                 ui.weak(if self.updates_only_new {
                     "All detected drivers are up to date."
                 } else {
                     "No driver packages returned for this model."
                 });
             } else {
-                let mut current_cat = "";
-                for item in visible_drivers {
-                    if item.category != current_cat && !item.category.is_empty() {
-                        if !current_cat.is_empty() {
-                            ui.add_space(4.0);
-                        }
-                        current_cat = &item.category;
-                        ui.colored_label(ROG_CYAN, RichText::new(current_cat).small().strong());
+                for (i, (cat, items)) in driver_groups.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(2.0);
                     }
-                    Self::draw_update_row(ui, item);
+                    let cat_new = items
+                        .iter()
+                        .filter(|u| u.status == UpdateStatus::UpdateAvailable)
+                        .count();
+                    let open = Self::draw_collapsible_subheading(
+                        ui,
+                        cat,
+                        cat,
+                        items.len(),
+                        cat_new,
+                        ROG_CYAN,
+                        cat_new > 0,
+                        &mut self.update_section_open,
+                    );
+                    if open {
+                        for item in items {
+                            Self::draw_update_row(ui, item);
+                        }
+                    }
                 }
             }
         });
@@ -1759,6 +1897,10 @@ impl eframe::App for GHelperApp {
             if !self.snapped_once {
                 self.ctrl.snap_window_bottom_right(hwnd);
                 self.snapped_once = true;
+            }
+            if self.relaunch_pending {
+                self.relaunch_pending = false;
+                self.ctrl.show_window();
             }
         }
 

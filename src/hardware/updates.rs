@@ -280,6 +280,33 @@ fn https_get_string(host: &str, path_and_query: &str) -> Result<String, String> 
     }
 }
 
+/// Normalizes a driver title to its family name by stripping embedded versions and OS suffixes,
+/// so historical releases of the same driver (e.g. 15 older AMD Chipset Driver entries) deduplicate.
+pub fn normalize_driver_family(title: &str) -> String {
+    let mut s = title.to_ascii_lowercase();
+    for marker in [
+        " for windows",
+        " (whql)",
+        " (package version)",
+        " windows 10",
+        " windows 11",
+    ] {
+        if let Some(idx) = s.find(marker) {
+            s.truncate(idx);
+        }
+    }
+    let words: Vec<&str> = s
+        .split_whitespace()
+        .filter(|w| {
+            let clean = w.trim_start_matches(['v', 'V']);
+            !(clean.contains('.')
+                && clean.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && clean.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        })
+        .collect();
+    words.join(" ")
+}
+
 /// Parses the JSON payload returned by ASUS's `GetPDBIOS` or `GetPDDrivers` endpoints.
 pub fn parse_asus_updates_json(json: &str) -> Result<Vec<HardwareUpdateItem>, String> {
     let root: Value =
@@ -293,6 +320,8 @@ pub fn parse_asus_updates_json(json: &str) -> Result<Vec<HardwareUpdateItem>, St
     };
 
     let mut updates = Vec::new();
+    let mut seen_families: HashSet<(String, String)> = HashSet::new();
+
     for group in groups {
         let category = group
             .get("Name")
@@ -300,6 +329,7 @@ pub fn parse_asus_updates_json(json: &str) -> Result<Vec<HardwareUpdateItem>, St
             .unwrap_or("")
             .trim()
             .to_string();
+        let is_bios_cat = category.eq_ignore_ascii_case("BIOS");
         let Some(files) = group.get("Files").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -321,6 +351,10 @@ pub fn parse_asus_updates_json(json: &str) -> Result<Vec<HardwareUpdateItem>, St
                 .trim()
                 .to_string();
 
+            if title.is_empty() && is_bios_cat && !raw_ver.is_empty() {
+                title = format!("BIOS {raw_ver}");
+            }
+
             if title.contains("Realtek LAN") {
                 if let Some(maj) = major_of(&raw_ver) {
                     title = format!("{title} {maj}");
@@ -333,43 +367,52 @@ pub fn parse_asus_updates_json(json: &str) -> Result<Vec<HardwareUpdateItem>, St
                 || title.contains("Armoury Crate");
 
             if !skip {
-                let download_url = file
-                    .get("DownloadUrl")
-                    .and_then(|d| d.get("Global"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let date = file
-                    .get("ReleaseDate")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let dedup_ok = if is_bios_cat {
+                    true
+                } else {
+                    let fam = normalize_driver_family(&title);
+                    fam.is_empty() || seen_families.insert((category.clone(), fam))
+                };
 
-                let mut hardwares = Vec::new();
-                if let Some(hw_arr) = file.get("HardwareInfoList").and_then(|v| v.as_array()) {
-                    for hw in hw_arr {
-                        if let Some(hwid) = hw.get("hardwareid").and_then(|v| v.as_str()) {
-                            let clean = cleanup_device_id(hwid.trim());
-                            if !clean.is_empty() {
-                                hardwares.push(clean);
+                if dedup_ok {
+                    let download_url = file
+                        .get("DownloadUrl")
+                        .and_then(|d| d.get("Global"))
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let date = file
+                        .get("ReleaseDate")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+
+                    let mut hardwares = Vec::new();
+                    if let Some(hw_arr) = file.get("HardwareInfoList").and_then(|v| v.as_array()) {
+                        for hw in hw_arr {
+                            if let Some(hwid) = hw.get("hardwareid").and_then(|v| v.as_str()) {
+                                let clean = cleanup_device_id(hwid.trim());
+                                if !clean.is_empty() {
+                                    hardwares.push(clean);
+                                }
                             }
                         }
                     }
-                }
 
-                updates.push(HardwareUpdateItem {
-                    category: category.clone(),
-                    title: title.clone(),
-                    version: raw_ver.clone(),
-                    installed_version: None,
-                    download_url,
-                    date,
-                    hardwares,
-                    status: UpdateStatus::NotInstalled,
-                    tip: format!("Download: {raw_ver}"),
-                });
+                    updates.push(HardwareUpdateItem {
+                        category: category.clone(),
+                        title: title.clone(),
+                        version: raw_ver.clone(),
+                        installed_version: None,
+                        download_url,
+                        date,
+                        hardwares,
+                        status: UpdateStatus::NotInstalled,
+                        tip: format!("Download: {raw_ver}"),
+                    });
+                }
             }
             prev_title = title;
         }
@@ -405,6 +448,8 @@ struct LocalDriver {
     version: String,
     is_extension: bool,
     entry: String,
+    provider: String,
+    source: String,
 }
 
 fn get_present_device_ids() -> Vec<String> {
@@ -642,6 +687,11 @@ fn build_local_inventory(device_ids: &[String]) -> Vec<LocalDriver> {
         {
             let desc =
                 prop_string(get_devnode_prop_bytes(dev_inst, &DEVPKEY_DEVICE_DESC)).unwrap_or_default();
+            let provider = prop_string(get_devnode_prop_bytes(
+                dev_inst,
+                &DEVPKEY_DEVICE_DRIVER_PROVIDER,
+            ))
+            .unwrap_or_default();
             for hwid in prop_list(get_devnode_prop_bytes(
                 dev_inst,
                 &DEVPKEY_DEVICE_HARDWARE_IDS,
@@ -651,6 +701,8 @@ fn build_local_inventory(device_ids: &[String]) -> Vec<LocalDriver> {
                     version: ver.clone(),
                     is_extension: false,
                     entry: desc.clone(),
+                    provider: provider.clone(),
+                    source: "PnP".to_string(),
                 });
             }
         }
@@ -669,6 +721,8 @@ fn build_local_inventory(device_ids: &[String]) -> Vec<LocalDriver> {
                             version: ver.to_string(),
                             is_extension: true,
                             entry: entry.clone(),
+                            provider: String::new(),
+                            source: "PnP Ext".to_string(),
                         });
                     }
                 }
@@ -686,12 +740,193 @@ fn build_local_inventory(device_ids: &[String]) -> Vec<LocalDriver> {
                     version: ver,
                     is_extension: true,
                     entry: sub,
+                    provider: "ASUS".to_string(),
+                    source: "Registry".to_string(),
                 });
             }
         }
     }
 
+    // Add installed software/drivers from Windows Uninstall registry & common-sense vendor dirs
+    let mut dir_hints: HashSet<PathBuf> = HashSet::new();
+    for (root, base) in [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ] {
+        for sub in enum_reg_subkeys(root, base) {
+            let full = format!(r"{base}\{sub}");
+            let Some(name) = read_reg_sz(root, &full, "DisplayName") else {
+                continue;
+            };
+            let ver = read_reg_sz(root, &full, "DisplayVersion").unwrap_or_default();
+            let loc = read_reg_sz(root, &full, "InstallLocation").unwrap_or_default();
+            if DottedVersion::parse(&ver).is_some() {
+                let src = if loc.is_empty() {
+                    "Registry".to_string()
+                } else {
+                    format!("Registry ({loc})")
+                };
+                list.push(LocalDriver {
+                    match_id: String::new(),
+                    version: ver,
+                    is_extension: true,
+                    entry: name,
+                    provider: String::new(),
+                    source: src,
+                });
+            }
+            if !loc.is_empty() {
+                let p = PathBuf::from(&loc);
+                if p.exists() {
+                    dir_hints.insert(p);
+                }
+            }
+        }
+    }
+
+    for fixed in [
+        r"C:\Program Files\AMD",
+        r"C:\Program Files (x86)\AMD\Chipset_Software",
+        r"C:\AMD\Chipset_Software",
+        r"C:\Chipset_Software",
+        r"C:\Program Files\Realtek",
+        r"C:\Program Files (x86)\Realtek\Audio",
+        r"C:\Program Files\Intel",
+        r"C:\Program Files\MediaTek",
+        r"C:\Program Files\ASUS",
+        r"C:\Program Files (x86)\ASUS",
+        r"C:\Program Files\WinRAR",
+        r"C:\Program Files\NVIDIA Corporation",
+    ] {
+        let p = PathBuf::from(fixed);
+        if p.exists() {
+            dir_hints.insert(p);
+        }
+    }
+
+    scan_common_sense_dirs(&dir_hints, &mut list);
     list
+}
+
+fn read_pe_file_version(path: &std::path::Path) -> Option<String> {
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(lptstrFilename: *const u16, lpdwHandle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstrFilename: *const u16,
+            dwHandle: u32,
+            dwLen: u32,
+            lpData: *mut core::ffi::c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            pBlock: *const core::ffi::c_void,
+            lpSubBlock: *const u16,
+            lplpBuffer: *mut *mut core::ffi::c_void,
+            puLen: *mut u32,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        dw_signature: u32,
+        dw_struc_version: u32,
+        dw_file_version_ms: u32,
+        dw_file_version_ls: u32,
+    }
+
+    let path_w = to_wide(&path.to_string_lossy());
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(path_w.as_ptr(), &mut handle) };
+    if size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(path_w.as_ptr(), 0, size, buf.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let root_w = to_wide(r"\");
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    if unsafe { VerQueryValueW(buf.as_ptr().cast(), root_w.as_ptr(), &mut ptr, &mut len) } == 0
+        || ptr.is_null()
+        || (len as usize) < std::mem::size_of::<VsFixedFileInfo>()
+    {
+        return None;
+    }
+    let info = unsafe { &*(ptr as *const VsFixedFileInfo) };
+    if info.dw_signature != 0xFEEF_04BD {
+        return None;
+    }
+    let maj = info.dw_file_version_ms >> 16;
+    let min = info.dw_file_version_ms & 0xFFFF;
+    let pat = info.dw_file_version_ls >> 16;
+    let bld = info.dw_file_version_ls & 0xFFFF;
+    if maj == 0 && min == 0 {
+        return None;
+    }
+    Some(format!("{maj}.{min}.{pat}.{bld}"))
+}
+
+fn scan_common_sense_dirs(dirs: &HashSet<PathBuf>, out: &mut Vec<LocalDriver>) {
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().cloned().map(|p| (p, 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= 250 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= 250 {
+                break;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 1 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            visited += 1;
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let lower = fname.to_ascii_lowercase();
+            if lower.ends_with(".exe") {
+                if let Some(ver) = read_pe_file_version(&path) {
+                    let stem = fname.strip_suffix(".exe").unwrap_or(&fname).to_string();
+                    out.push(LocalDriver {
+                        match_id: String::new(),
+                        version: ver,
+                        is_extension: true,
+                        entry: format!("{stem} {}", dir.display()),
+                        provider: String::new(),
+                        source: format!("Dir: {}", path.display()),
+                    });
+                }
+            } else if lower == "version.ini" || lower == "setup.ini" {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    for line in text.lines() {
+                        if let Some((k, v)) = line.split_once('=') {
+                            if k.trim().eq_ignore_ascii_case("Version") {
+                                let v_clean = v.trim().to_string();
+                                if DottedVersion::parse(&v_clean).is_some() {
+                                    out.push(LocalDriver {
+                                        match_id: String::new(),
+                                        version: v_clean,
+                                        is_extension: true,
+                                        entry: dir.display().to_string(),
+                                        provider: String::new(),
+                                        source: format!("Dir: {}", path.display()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Extracts `DriverVer = <date>, <version>` from a Windows `.inf` file without regex crates.
@@ -793,22 +1028,24 @@ fn build_staged_driver_versions(need_hwids: &HashSet<String>) -> HashMap<String,
     map
 }
 
-fn max_version_str<'a>(versions: impl Iterator<Item = &'a str>) -> Option<String> {
-    let mut best: Option<(DottedVersion, &'a str)> = None;
-    for v in versions {
+fn max_version_entry<'a>(
+    items: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<(String, String)> {
+    let mut best: Option<(DottedVersion, &'a str, &'a str)> = None;
+    for (v, src) in items {
         if let Some(parsed) = DottedVersion::parse(v) {
-            if best.map(|(b, _)| parsed > b).unwrap_or(true) {
-                best = Some((parsed, v));
+            if best.map(|(b, _, _)| parsed > b).unwrap_or(true) {
+                best = Some((parsed, v, src));
             }
         }
     }
-    best.map(|(_, s)| s.to_string())
+    best.map(|(_, v, s)| (v.to_string(), s.to_string()))
 }
 
 fn resolve_installed_version(
     inventory: &[LocalDriver],
     item: &HardwareUpdateItem,
-) -> Option<String> {
+) -> Option<(String, String)> {
     if !item.hardwares.is_empty() {
         let matched: Vec<&LocalDriver> = inventory
             .iter()
@@ -850,17 +1087,167 @@ fn resolve_installed_version(
             }
         };
 
-        return max_version_str(pool.iter().map(|d| d.version.as_str()));
+        return max_version_entry(pool.iter().map(|d| (d.version.as_str(), d.source.as_str())));
     }
 
-    // Items without hardware IDs (e.g. Dolby, DisplayHDR): match by first word against extensions/registry
+    // Desktop & no-HWID fallback matching by category, vendor, and common-sense dirs/registry
+    let title_l = item.title.to_ascii_lowercase();
+    let cat_l = item.category.to_ascii_lowercase();
+
+    if cat_l == "lan" && (title_l.contains("intel") || title_l.contains("i225") || title_l.contains("i226")) {
+        return max_version_entry(
+            inventory
+                .iter()
+                .filter(|d| {
+                    !d.is_extension
+                        && (d.entry.to_ascii_lowercase().contains("i225")
+                            || d.entry.to_ascii_lowercase().contains("i226")
+                            || (d.provider.to_ascii_lowercase().contains("intel")
+                                && d.entry.to_ascii_lowercase().contains("ethernet")))
+                })
+                .map(|d| (d.version.as_str(), d.source.as_str())),
+        );
+    }
+
+    if cat_l == "wireless" {
+        let vendor = if title_l.contains("mediatek") || title_l.contains("mt7922") {
+            "mediatek"
+        } else if title_l.contains("intel") {
+            "intel"
+        } else if title_l.contains("realtek") {
+            "realtek"
+        } else {
+            ""
+        };
+        if !vendor.is_empty() {
+            return max_version_entry(
+                inventory
+                    .iter()
+                    .filter(|d| {
+                        !d.is_extension
+                            && (d.provider.to_ascii_lowercase().contains(vendor)
+                                || d.entry.to_ascii_lowercase().contains(vendor))
+                            && (d.entry.to_ascii_lowercase().contains("wi-fi")
+                                || d.entry.to_ascii_lowercase().contains("wifi")
+                                || d.entry.to_ascii_lowercase().contains("wireless")
+                                || d.entry.to_ascii_lowercase().contains("wlan"))
+                    })
+                    .map(|d| (d.version.as_str(), d.source.as_str())),
+            );
+        }
+    }
+
+    if cat_l == "bluetooth" {
+        let vendor = if title_l.contains("mediatek") || title_l.contains("mt7922") {
+            "mediatek"
+        } else if title_l.contains("intel") {
+            "intel"
+        } else if title_l.contains("realtek") {
+            "realtek"
+        } else {
+            ""
+        };
+        if !vendor.is_empty() {
+            return max_version_entry(
+                inventory
+                    .iter()
+                    .filter(|d| {
+                        let e = d.entry.to_ascii_lowercase();
+                        !d.is_extension
+                            && (d.provider.to_ascii_lowercase().contains(vendor) || e.contains(vendor))
+                            && e.contains("bluetooth")
+                            && !e.contains("audio")
+                    })
+                    .map(|d| (d.version.as_str(), d.source.as_str())),
+            );
+        }
+    }
+
+    if cat_l == "audio" && title_l.contains("realtek") {
+        return max_version_entry(
+            inventory
+                .iter()
+                .filter(|d| {
+                    let e = d.entry.to_ascii_lowercase();
+                    e.contains("realtek")
+                        && e.contains("audio")
+                        && !e.contains("effects")
+                        && !e.contains("universal")
+                        && !e.contains("asio")
+                        && !e.contains("hardware support")
+                })
+                .map(|d| (d.version.as_str(), d.source.as_str())),
+        );
+    }
+
+    if cat_l == "chipset" && title_l.contains("amd") && title_l.contains("chipset") {
+        return max_version_entry(
+            inventory
+                .iter()
+                .filter(|d| {
+                    let e = d.entry.to_ascii_lowercase();
+                    e.contains("amd chipset") || e.contains("amd_chipset")
+                })
+                .map(|d| (d.version.as_str(), d.source.as_str())),
+        );
+    }
+
+    if cat_l.contains("vga") && title_l.contains("amd") {
+        let has_amd_gpu = inventory
+            .iter()
+            .any(|d| !d.is_extension && d.match_id.to_ascii_uppercase().contains("PCI\\VEN_1002"));
+        if has_amd_gpu {
+            return max_version_entry(
+                inventory
+                    .iter()
+                    .filter(|d| {
+                        let e = d.entry.to_ascii_lowercase();
+                        e.contains("amd software") || (!d.is_extension && e.contains("radeon"))
+                    })
+                    .map(|d| (d.version.as_str(), d.source.as_str())),
+            );
+        }
+        return None;
+    }
+
+    if cat_l == "sata" && title_l.contains("raid") {
+        return max_version_entry(
+            inventory
+                .iter()
+                .filter(|d| {
+                    let e = d.entry.to_ascii_lowercase();
+                    e.contains("raidxpert") || e.contains("amd raid")
+                })
+                .map(|d| (d.version.as_str(), d.source.as_str())),
+        );
+    }
+
+    if title_l.contains("ai suite") {
+        return max_version_entry(
+            inventory
+                .iter()
+                .filter(|d| d.entry.to_ascii_lowercase().contains("ai suite"))
+                .map(|d| (d.version.as_str(), d.source.as_str())),
+        );
+    }
+
+    if title_l.contains("winrar") {
+        return max_version_entry(
+            inventory
+                .iter()
+                .filter(|d| d.entry.to_ascii_lowercase().contains("winrar"))
+                .map(|d| (d.version.as_str(), d.source.as_str())),
+        );
+    }
+
+    // Generic fallback: match by first word against extensions/registry
     let key = item.title.split_whitespace().next().unwrap_or("");
     if key.len() < 3 {
         return None;
     }
     let key_lower = key.to_ascii_lowercase();
     let target_major = major_of(&item.version);
-    max_version_str(
+    max_version_entry(
         inventory
             .iter()
             .filter(|d| {
@@ -868,7 +1255,7 @@ fn resolve_installed_version(
                     && major_of(&d.version) == target_major
                     && d.entry.to_ascii_lowercase().contains(&key_lower)
             })
-            .map(|d| d.version.as_str()),
+            .map(|d| (d.version.as_str(), d.source.as_str())),
     )
 }
 
@@ -937,7 +1324,14 @@ fn resolve_bios_statuses(
     device_ids: &[String],
 ) {
     let mcu_ver = mcu_firmware_version();
+    let max_bios = items
+        .iter()
+        .filter(|i| !i.title.contains("MCU") && !i.title.contains("Firmware"))
+        .filter_map(|i| i.version.parse::<u32>().ok())
+        .max();
+
     for item in items {
+        let is_plain_bios = !item.title.contains("MCU") && !item.title.contains("Firmware");
         let local = if item.title.contains("MCU") {
             mcu_ver.clone()
         } else if item.title.contains("Firmware") {
@@ -950,13 +1344,21 @@ fn resolve_bios_statuses(
 
         if let Some(ref iv_str) = local {
             if let (Ok(sv), Ok(iv)) = (item.version.parse::<u32>(), iv_str.parse::<u32>()) {
-                item.status = if sv > iv {
-                    UpdateStatus::UpdateAvailable
+                if sv > iv {
+                    if is_plain_bios && max_bios.is_some_and(|m| sv < m) {
+                        item.status = UpdateStatus::NotInstalled;
+                        item.installed_version = Some(iv_str.clone());
+                        item.tip = format!("Superseded by BIOS {}\nInstalled: {iv_str}", max_bios.unwrap_or(sv));
+                    } else {
+                        item.status = UpdateStatus::UpdateAvailable;
+                        item.installed_version = Some(iv_str.clone());
+                        item.tip = format!("Download: {}\nInstalled: {iv_str}", item.version);
+                    }
                 } else {
-                    UpdateStatus::UpToDate
-                };
-                item.installed_version = Some(iv_str.clone());
-                item.tip = format!("Download: {}\nInstalled: {iv_str}", item.version);
+                    item.status = UpdateStatus::UpToDate;
+                    item.installed_version = Some(iv_str.clone());
+                    item.tip = format!("Download: {}\nInstalled: {iv_str}", item.version);
+                }
             }
         }
     }
@@ -964,12 +1366,12 @@ fn resolve_bios_statuses(
 
 fn resolve_driver_statuses(items: &mut [HardwareUpdateItem], device_ids: &[String]) {
     let inventory = build_local_inventory(device_ids);
-    let mut installed: Vec<Option<String>> = Vec::with_capacity(items.len());
+    let mut installed: Vec<Option<(String, String)>> = Vec::with_capacity(items.len());
     let mut need_staged: HashSet<String> = HashSet::new();
 
     for item in items.iter() {
         let inst = resolve_installed_version(&inventory, item);
-        let needs_store = match inst.as_deref() {
+        let needs_store = match inst.as_ref().map(|(v, _)| v.as_str()) {
             None => true,
             Some(iv) => major_of(iv) != major_of(&item.version),
         };
@@ -981,7 +1383,11 @@ fn resolve_driver_statuses(items: &mut [HardwareUpdateItem], device_ids: &[Strin
         installed.push(inst);
     }
 
-    hide_absent_adapters(items, &inventory, &installed, &mut need_staged);
+    let installed_vers: Vec<Option<String>> = installed
+        .iter()
+        .map(|o| o.as_ref().map(|(v, _)| v.clone()))
+        .collect();
+    hide_absent_adapters(items, &inventory, &installed_vers, &mut need_staged);
     let staged = build_staged_driver_versions(&need_staged);
     let mut store_packages: Option<Vec<String>> = None;
 
@@ -991,34 +1397,37 @@ fn resolve_driver_statuses(items: &mut [HardwareUpdateItem], device_ids: &[Strin
         }
 
         let mut ver = installed[n].clone();
-        let needs_store = match ver.as_deref() {
+        let needs_store = match ver.as_ref().map(|(v, _)| v.as_str()) {
             None => true,
             Some(iv) => major_of(iv) != major_of(&item.version),
         };
         if needs_store && !item.hardwares.is_empty() {
             let target_major = major_of(&item.version);
-            if let Some(staged_ver) = max_version_str(
-                item.hardwares
-                    .iter()
-                    .filter_map(|h| staged.get(h).map(|s| s.as_str()))
-                    .filter(|v| major_of(v) == target_major),
-            ) {
-                ver = Some(staged_ver);
+            if let Some(staged_ver) = item
+                .hardwares
+                .iter()
+                .filter_map(|h| staged.get(h).map(|s| s.as_str()))
+                .filter(|v| major_of(v) == target_major)
+                .filter_map(|v| DottedVersion::parse(v).map(|p| (p, v)))
+                .max_by_key(|(p, _)| *p)
+                .map(|(_, v)| v.to_string())
+            {
+                ver = Some((staged_ver, "DriverStore".to_string()));
             }
         }
 
-        if let (Some(iv_str), Some(sv), Some(iv)) = (
-            ver.as_deref(),
+        if let (Some((iv_str, src)), Some(sv), Some(iv)) = (
+            ver.as_ref(),
             DottedVersion::parse(&item.version),
-            ver.as_deref().and_then(DottedVersion::parse),
+            ver.as_ref().and_then(|(v, _)| DottedVersion::parse(v)),
         ) {
             item.status = if sv > iv {
                 UpdateStatus::UpdateAvailable
             } else {
                 UpdateStatus::UpToDate
             };
-            item.installed_version = Some(iv_str.to_string());
-            item.tip = format!("Download: {}\nInstalled: {iv_str}", item.version);
+            item.installed_version = Some(iv_str.clone());
+            item.tip = format!("Download: {}\nInstalled: {iv_str} ({src})", item.version);
         } else if item.version.to_ascii_lowercase().contains("store") {
             let pkgs = store_packages.get_or_insert_with(|| {
                 enum_reg_subkeys(
@@ -1192,6 +1601,92 @@ mod tests {
         assert_eq!(
             extract_inf_driver_ver(inf).as_deref(),
             Some("32.0.13001.2001")
+        );
+    }
+
+    #[test]
+    fn parses_desktop_bios_with_empty_title_and_marks_latest_only() {
+        let sample = r#"{
+            "Result": {
+                "Obj": [{
+                    "Name": "BIOS",
+                    "Files": [
+                        { "Title": "", "Version": "4017", "ReleaseDate": "2026/12/10", "DownloadUrl": { "Global": "https://dl.asus.com/4017.zip" }, "HardwareInfoList": [] },
+                        { "Title": "", "Version": "4005", "ReleaseDate": "2026/10/27", "DownloadUrl": { "Global": "https://dl.asus.com/4005.zip" }, "HardwareInfoList": [] },
+                        { "Title": "", "Version": "3854", "ReleaseDate": "2026/05/01", "DownloadUrl": { "Global": "https://dl.asus.com/3854.zip" }, "HardwareInfoList": [] }
+                    ]
+                }]
+            }
+        }"#;
+        let mut items = parse_asus_updates_json(sample).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].title, "BIOS 4017");
+        resolve_bios_statuses(&mut items, "3854", &[]);
+        assert_eq!(items[0].status, UpdateStatus::UpdateAvailable);
+        assert_eq!(items[1].status, UpdateStatus::NotInstalled); // superseded 4005
+        assert_eq!(items[2].status, UpdateStatus::UpToDate);
+    }
+
+    #[test]
+    fn deduplicates_desktop_driver_families_and_matches_by_category() {
+        assert_eq!(
+            normalize_driver_family("AMD Chipset Driver V8.09.10.2141 for Windows 10 64-bit, Windows 11 64-bit.(WHQL)"),
+            "amd chipset driver"
+        );
+        assert_eq!(
+            normalize_driver_family("AMD Chipset driver v8.03.25.247 for Windows 10/11 64-bit."),
+            "amd chipset driver"
+        );
+
+        let inv = vec![
+            LocalDriver {
+                match_id: "PCI\\VEN_8086&DEV_15F3".into(),
+                version: "2.1.5.7".into(),
+                is_extension: false,
+                entry: "Intel(R) Ethernet Controller (3) I225-V".into(),
+                provider: "Intel".into(),
+                source: "PnP".into(),
+            },
+            LocalDriver {
+                match_id: String::new(),
+                version: "8.11.26.148".into(),
+                is_extension: true,
+                entry: "AMD Chipset Software".into(),
+                provider: String::new(),
+                source: r"Registry (C:\Chipset_Software\)".into(),
+            },
+        ];
+
+        let lan_item = HardwareUpdateItem {
+            category: "LAN".into(),
+            title: "Intel I225/I226 LAN driver v2.1.5.7".into(),
+            version: "2.1.5.7".into(),
+            installed_version: None,
+            download_url: String::new(),
+            date: String::new(),
+            hardwares: Vec::new(),
+            status: UpdateStatus::NotInstalled,
+            tip: String::new(),
+        };
+        assert_eq!(
+            resolve_installed_version(&inv, &lan_item).map(|(v, _)| v).as_deref(),
+            Some("2.1.5.7")
+        );
+
+        let chipset_item = HardwareUpdateItem {
+            category: "Chipset".into(),
+            title: "AMD Chipset Driver V8.09.10.2141".into(),
+            version: "8.09.10.2141".into(),
+            installed_version: None,
+            download_url: String::new(),
+            date: String::new(),
+            hardwares: Vec::new(),
+            status: UpdateStatus::NotInstalled,
+            tip: String::new(),
+        };
+        assert_eq!(
+            resolve_installed_version(&inv, &chipset_item).map(|(v, _)| v).as_deref(),
+            Some("8.11.26.148")
         );
     }
 }

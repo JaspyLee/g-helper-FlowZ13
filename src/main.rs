@@ -35,6 +35,10 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        log_info!("PANIC: {info}");
+    }));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if let Some(cmd) = args.first().map(|s| s.as_str()) {
@@ -42,6 +46,29 @@ fn main() {
             "--info" | "info" => {
                 attach_parent_console();
                 run_diagnostics();
+                return;
+            }
+            "--check-updates" | "check-updates" => {
+                attach_parent_console();
+                let info = SystemInfo::detect();
+                let snap = hardware::updates::check_all_updates(&info.bios_version, &info.model);
+                println!(
+                    "Updates for {} (BIOS {}): {} BIOS, {} drivers, {} new",
+                    snap.model_short,
+                    snap.bios_current,
+                    snap.bios_items.len(),
+                    snap.driver_items.len(),
+                    snap.new_updates_count()
+                );
+                for item in snap.bios_items.iter().chain(snap.driver_items.iter()) {
+                    println!(
+                        "  [{:?}] [{}] {} | web={} | inst={:?}",
+                        item.status, item.category, item.title, item.version, item.installed_version
+                    );
+                }
+                if let Some(err) = snap.last_error {
+                    eprintln!("Errors: {err}");
+                }
                 return;
             }
             "--mode" => {
@@ -134,7 +161,7 @@ fn main() {
         options,
         Box::new(move |cc| {
             app_ctrl.attach_ui_context(cc.egui_ctx.clone(), start_minimized);
-            Ok(Box::new(GHelperApp::new(app_ctrl, start_minimized)))
+            Ok(Box::new(GHelperApp::new(app_ctrl, start_minimized, is_relaunch)))
         }),
     );
 

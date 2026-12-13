@@ -87,6 +87,7 @@ pub fn relaunch_as_admin() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
+    crate::log_info!("Relaunching as Administrator: {}", exe.display());
     let verb = to_wide("runas");
     let file = to_wide(&exe.to_string_lossy());
     let params = to_wide("--relaunch");
