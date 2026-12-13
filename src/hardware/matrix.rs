@@ -964,61 +964,104 @@ pub fn pick_media_file_dialog() -> Option<String> {
 // 22×16 Animation Engine + Supersampled 3×5 Pixel Font + Arbitrary Rotation
 // ============================================================================
 
-const CW: usize = 44;
-const CH: usize = 32;
+const TEXT_CANVAS_SIZE: usize = 64;
 
-struct Canvas44x32 {
-    px: [[[f32; 3]; CW]; CH],
+struct TextCanvas {
+    px: [[[f32; 3]; TEXT_CANVAS_SIZE]; TEXT_CANVAS_SIZE],
 }
 
-impl Canvas44x32 {
+impl TextCanvas {
     fn new() -> Self {
         Self {
-            px: [[[0.0; 3]; CW]; CH],
+            px: [[[0.0; 3]; TEXT_CANVAS_SIZE]; TEXT_CANVAS_SIZE],
         }
     }
 
-    fn set(&mut self, x: i32, y: i32, rgb: [f32; 3]) {
-        if x >= 0 && x < CW as i32 && y >= 0 && y < CH as i32 {
-            self.px[y as usize][x as usize] = rgb;
-        }
-    }
-
-    fn draw_char_3x5(&mut self, ch: char, x0: i32, y0: i32, scale: i32, rgb: [f32; 3]) {
-        let rows = glyph_3x5(ch);
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..3 {
-                if (bits >> (2 - rx)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            self.set(x0 + (rx as i32) * scale + sx, y0 + (ry as i32) * scale + sy, rgb);
-                        }
-                    }
-                }
+    fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [f32; 3]) {
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(TEXT_CANVAS_SIZE as i32);
+        let iy1 = (y1.ceil() as i32).min(TEXT_CANVAS_SIZE as i32);
+        for y in iy0..iy1 {
+            for x in ix0..ix1 {
+                self.px[y as usize][x as usize] = rgb;
             }
         }
     }
 
-    fn draw_text_3x5(&mut self, text: &str, x0: i32, y0: i32, scale: i32, rgb: [f32; 3]) {
-        let step = 4 * scale;
+    fn measure_5x7(text: &str) -> f32 {
+        let mut w = 0.0f32;
+        let mut first = true;
+        for ch in text.chars() {
+            let (gw, _) = glyph_5x7(ch);
+            if !first {
+                w += 1.0;
+            }
+            w += gw as f32;
+            first = false;
+        }
+        w
+    }
+
+    fn draw_text_5x7_scaled(&mut self, text: &str, x0: f32, y0: f32, scale: f32, rgb: [f32; 3]) {
         let mut x = x0;
         for ch in text.chars() {
-            self.draw_char_3x5(ch, x, y0, scale, rgb);
-            x += step;
+            let (gw, rows) = glyph_5x7(ch);
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..gw {
+                    if (bits >> (gw - 1 - rx)) & 1 == 1 {
+                        let px0 = x + (rx as f32) * scale;
+                        let py0 = y0 + (ry as f32) * scale;
+                        self.fill_rect(px0, py0, px0 + scale, py0 + scale, rgb);
+                    }
+                }
+            }
+            x += (gw as f32 + 1.0) * scale;
         }
     }
 
-    fn sample_bilinear(&self, ux: f32, uy: f32) -> [f32; 3] {
-        // Map logical unit circle [-1, 1] onto 44x32 canvas center (22.0, 16.0)
-        let fx = ux * 18.0 + 21.5;
-        let fy = uy * 13.5 + 15.5;
-        if fx < -0.5 || fy < -0.5 || fx > (CW as f32 - 0.5) || fy > (CH as f32 - 0.5) {
+    fn measure_4x5(text: &str) -> f32 {
+        let mut w = 0.0f32;
+        let mut first = true;
+        for ch in text.chars() {
+            let (gw, _) = glyph_4x5(ch);
+            if !first {
+                w += 1.0;
+            }
+            w += gw as f32;
+            first = false;
+        }
+        w
+    }
+
+    fn draw_text_4x5_scaled(&mut self, text: &str, x0: f32, y0: f32, scale: f32, rgb: [f32; 3]) {
+        let mut x = x0;
+        for ch in text.chars() {
+            let (gw, rows) = glyph_4x5(ch);
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..gw {
+                    if (bits >> (gw - 1 - rx)) & 1 == 1 {
+                        let px0 = x + (rx as f32) * scale;
+                        let py0 = y0 + (ry as f32) * scale;
+                        self.fill_rect(px0, py0, px0 + scale, py0 + scale, rgb);
+                    }
+                }
+            }
+            x += (gw as f32 + 1.0) * scale;
+        }
+    }
+
+    fn sample_crisp(&self, ux: f32, uy: f32) -> [f32; 3] {
+        let max_c = (TEXT_CANVAS_SIZE - 1) as f32;
+        let fx = (ux * 0.5 + 0.5) * max_c;
+        let fy = (uy * 0.5 + 0.5) * max_c;
+        if fx < -0.5 || fy < -0.5 || fx > (max_c + 0.5) || fy > (max_c + 0.5) {
             return [0.0, 0.0, 0.0];
         }
-        let x0 = (fx.floor() as i32).clamp(0, CW as i32 - 1) as usize;
-        let y0 = (fy.floor() as i32).clamp(0, CH as i32 - 1) as usize;
-        let x1 = (x0 + 1).min(CW - 1);
-        let y1 = (y0 + 1).min(CH - 1);
+        let x0 = (fx.floor() as i32).clamp(0, TEXT_CANVAS_SIZE as i32 - 1) as usize;
+        let y0 = (fy.floor() as i32).clamp(0, TEXT_CANVAS_SIZE as i32 - 1) as usize;
+        let x1 = (x0 + 1).min(TEXT_CANVAS_SIZE - 1);
+        let y1 = (y0 + 1).min(TEXT_CANVAS_SIZE - 1);
         let tx = (fx - x0 as f32).clamp(0.0, 1.0);
         let ty = (fy - y0 as f32).clamp(0.0, 1.0);
 
@@ -1028,57 +1071,96 @@ impl Canvas44x32 {
             let b = self.px[y1][x0][ch] * (1.0 - tx) + self.px[y1][x1][ch] * tx;
             out[ch] = a * (1.0 - ty) + b * ty;
         }
+
+        // Smoothstep contrast shaping keeps rotated pixel strokes bold & readable
+        let luma = out[0].max(out[1]).max(out[2]);
+        if luma > 1e-4 {
+            let edge0 = 0.16f32;
+            let edge1 = 0.68f32;
+            let s = ((luma - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            let shaped = s * s * (3.0 - 2.0 * s);
+            let gain = shaped / luma;
+            out[0] = (out[0] * gain).clamp(0.0, 1.0);
+            out[1] = (out[1] * gain).clamp(0.0, 1.0);
+            out[2] = (out[2] * gain).clamp(0.0, 1.0);
+        }
         out
     }
 }
 
-fn glyph_3x5(ch: char) -> [u8; 5] {
+/// Chunky, bold 5×7 proportional arcade pixel font (double-thick strokes).
+fn glyph_5x7(ch: char) -> (u8, [u8; 7]) {
     match ch.to_ascii_uppercase() {
-        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
-        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
-        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
-        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-        'J' => [0b001, 0b001, 0b001, 0b101, 0b111],
-        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
-        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
-        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
-        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
-        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
-        'R' => [0b111, 0b101, 0b110, 0b101, 0b101],
-        'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
-        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
-        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
-        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
-        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
-        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
-        '°' => [0b010, 0b101, 0b010, 0b000, 0b000],
-        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
-        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
-        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
-        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
-        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
-        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
-        '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
-        _ => [0; 5],
+        '0' => (5, [0b01110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110]),
+        '1' => (4, [0b0110, 0b1110, 0b0110, 0b0110, 0b0110, 0b0110, 0b1111]),
+        '2' => (5, [0b01110, 0b11011, 0b00011, 0b00110, 0b01100, 0b11000, 0b11111]),
+        '3' => (5, [0b11110, 0b00011, 0b00011, 0b01110, 0b00011, 0b00011, 0b11110]),
+        '4' => (5, [0b11011, 0b11011, 0b11011, 0b11111, 0b00011, 0b00011, 0b00011]),
+        '5' => (5, [0b11111, 0b11000, 0b11110, 0b00011, 0b00011, 0b11011, 0b01110]),
+        '6' => (5, [0b01110, 0b11000, 0b11000, 0b11110, 0b11011, 0b11011, 0b01110]),
+        '7' => (5, [0b11111, 0b00011, 0b00110, 0b00110, 0b01100, 0b01100, 0b01100]),
+        '8' => (5, [0b01110, 0b11011, 0b11011, 0b01110, 0b11011, 0b11011, 0b01110]),
+        '9' => (5, [0b01110, 0b11011, 0b11011, 0b01111, 0b00011, 0b00011, 0b01110]),
+        'A' => (5, [0b01110, 0b11011, 0b11011, 0b11111, 0b11011, 0b11011, 0b11011]),
+        'B' => (5, [0b11110, 0b11011, 0b11011, 0b11110, 0b11011, 0b11011, 0b11110]),
+        'C' => (5, [0b01111, 0b11000, 0b11000, 0b11000, 0b11000, 0b11000, 0b01111]),
+        'D' => (5, [0b11110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b11110]),
+        'E' => (5, [0b11111, 0b11000, 0b11000, 0b11110, 0b11000, 0b11000, 0b11111]),
+        'F' => (5, [0b11111, 0b11000, 0b11000, 0b11110, 0b11000, 0b11000, 0b11000]),
+        'G' => (5, [0b01111, 0b11000, 0b11000, 0b11011, 0b11011, 0b11011, 0b01111]),
+        'H' => (5, [0b11011, 0b11011, 0b11011, 0b11111, 0b11011, 0b11011, 0b11011]),
+        'I' => (4, [0b1111, 0b0110, 0b0110, 0b0110, 0b0110, 0b0110, 0b1111]),
+        'J' => (5, [0b00111, 0b00011, 0b00011, 0b00011, 0b11011, 0b11011, 0b01110]),
+        'K' => (5, [0b11011, 0b11011, 0b11110, 0b11100, 0b11110, 0b11011, 0b11011]),
+        'L' => (5, [0b11000, 0b11000, 0b11000, 0b11000, 0b11000, 0b11000, 0b11111]),
+        'M' => (5, [0b11011, 0b11111, 0b11111, 0b11111, 0b11011, 0b11011, 0b11011]),
+        'N' => (5, [0b11011, 0b11111, 0b11111, 0b11111, 0b11011, 0b11011, 0b11011]),
+        'O' => (5, [0b01110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110]),
+        'P' => (5, [0b11110, 0b11011, 0b11011, 0b11110, 0b11000, 0b11000, 0b11000]),
+        'Q' => (5, [0b01110, 0b11011, 0b11011, 0b11011, 0b11111, 0b01110, 0b00011]),
+        'R' => (5, [0b11110, 0b11011, 0b11011, 0b11110, 0b11100, 0b11011, 0b11011]),
+        'S' => (5, [0b01111, 0b11000, 0b11000, 0b01110, 0b00011, 0b00011, 0b11110]),
+        'T' => (5, [0b11111, 0b11111, 0b01110, 0b01110, 0b01110, 0b01110, 0b01110]),
+        'U' => (5, [0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110]),
+        'V' => (5, [0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110, 0b00100]),
+        'W' => (5, [0b11011, 0b11011, 0b11011, 0b11111, 0b11111, 0b11111, 0b11011]),
+        'X' => (5, [0b11011, 0b11011, 0b01110, 0b01110, 0b01110, 0b11011, 0b11011]),
+        'Y' => (5, [0b11011, 0b11011, 0b11011, 0b01110, 0b01110, 0b01110, 0b01110]),
+        'Z' => (5, [0b11111, 0b00011, 0b00110, 0b01100, 0b11000, 0b11000, 0b11111]),
+        '°' => (3, [0b111, 0b101, 0b111, 0b000, 0b000, 0b000, 0b000]),
+        '%' => (5, [0b11001, 0b11011, 0b00110, 0b01100, 0b11011, 0b10011, 0b00000]),
+        ':' => (2, [0b00, 0b11, 0b11, 0b00, 0b11, 0b11, 0b00]),
+        '.' => (2, [0b00, 0b00, 0b00, 0b00, 0b00, 0b11, 0b11]),
+        ',' => (2, [0b00, 0b00, 0b00, 0b00, 0b11, 0b01, 0b10]),
+        '-' => (4, [0b0000, 0b0000, 0b0000, 0b1111, 0b1111, 0b0000, 0b0000]),
+        '+' => (4, [0b0000, 0b0110, 0b0110, 0b1111, 0b0110, 0b0110, 0b0000]),
+        '/' => (5, [0b00011, 0b00011, 0b00110, 0b01100, 0b11000, 0b11000, 0b00000]),
+        '!' => (2, [0b11, 0b11, 0b11, 0b11, 0b00, 0b11, 0b11]),
+        '?' => (5, [0b01110, 0b11011, 0b00011, 0b00110, 0b00110, 0b00000, 0b00110]),
+        '_' => (4, [0b0000, 0b0000, 0b0000, 0b0000, 0b0000, 0b0000, 0b1111]),
+        '#' => (5, [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000]),
+        '(' => (3, [0b011, 0b110, 0b110, 0b110, 0b110, 0b110, 0b011]),
+        ')' => (3, [0b110, 0b011, 0b011, 0b011, 0b011, 0b011, 0b110]),
+        ' ' => (3, [0; 7]),
+        _ => (3, [0; 7]),
+    }
+}
+
+/// Bold 4×5 micro font for compact telemetry labels (`CPU`, `GPU`, `PPT`, `TIME`).
+fn glyph_4x5(ch: char) -> (u8, [u8; 5]) {
+    match ch.to_ascii_uppercase() {
+        'C' => (4, [0b0111, 0b1100, 0b1100, 0b1100, 0b0111]),
+        'E' => (4, [0b1111, 0b1100, 0b1110, 0b1100, 0b1111]),
+        'G' => (4, [0b0111, 0b1100, 0b1101, 0b1101, 0b0111]),
+        'I' => (3, [0b111, 0b010, 0b010, 0b010, 0b111]),
+        'M' => (5, [0b11011, 0b11111, 0b11011, 0b11011, 0b11011]),
+        'P' => (4, [0b1110, 0b1101, 0b1110, 0b1100, 0b1100]),
+        'T' => (4, [0b1111, 0b0110, 0b0110, 0b0110, 0b0110]),
+        'U' => (4, [0b1101, 0b1101, 0b1101, 0b1101, 0b0111]),
+        _ => {
+            let (w, r7) = glyph_5x7(ch);
+            (w, [r7[0], r7[1], r7[3], r7[5], r7[6]])
+        }
     }
 }
 
@@ -1275,7 +1357,7 @@ impl MatrixRenderer {
                     MatrixMode::Radar => sample_radar(ux, uy, t, p_col, s_col),
                     MatrixMode::Starfield => sample_starfield(ux, uy, t, s_col),
                     MatrixMode::Telemetry | MatrixMode::ScrollingText => {
-                        canvas.as_ref().map_or([0.0; 3], |cv| cv.sample_bilinear(ux, uy))
+                        canvas.as_ref().map_or([0.0; 3], |cv| cv.sample_crisp(ux, uy))
                     }
                     MatrixMode::CustomMedia => self
                         .loaded_media
@@ -1304,8 +1386,8 @@ impl MatrixRenderer {
         t: f32,
         p_col: [f32; 3],
         s_col: [f32; 3],
-    ) -> Canvas44x32 {
-        let mut cv = Canvas44x32::new();
+    ) -> TextCanvas {
+        let mut cv = TextCanvas::new();
         let src = match cfg.telemetry_source {
             MatrixTelemetrySource::Cycle => match ((t / 3.5) as usize) % 4 {
                 0 => MatrixTelemetrySource::CpuTemp,
@@ -1348,25 +1430,29 @@ impl MatrixRenderer {
             }
         };
 
-        let top_w = (top_lbl.chars().count() as i32) * 4 - 1;
-        cv.draw_text_3x5(&top_lbl, (CW as i32 - top_w) / 2, 4, 1, s_col);
+        let top_scale = 2.0f32;
+        let top_w = TextCanvas::measure_4x5(&top_lbl) * top_scale;
+        cv.draw_text_4x5_scaled(&top_lbl, (64.0 - top_w) * 0.5, 10.0, top_scale, s_col);
 
-        let scale = if val_txt.chars().count() <= 3 { 2 } else { 1 };
-        let val_w = (val_txt.chars().count() as i32) * 4 * scale - scale;
-        let val_y = if scale == 2 { 13 } else { 15 };
-        cv.draw_text_3x5(&val_txt, (CW as i32 - val_w) / 2, val_y, scale, val_col);
+        let raw_w = TextCanvas::measure_5x7(&val_txt).max(1.0);
+        let val_scale = (52.0 / raw_w).clamp(1.6, 3.6);
+        let val_w = raw_w * val_scale;
+        let val_h = 7.0 * val_scale;
+        let val_y = 25.0 + (26.0 - val_h) * 0.5;
+        cv.draw_text_5x7_scaled(&val_txt, (64.0 - val_w) * 0.5, val_y, val_scale, val_col);
         cv
     }
 
-    fn build_scroll_canvas(&self, text: &str, t: f32, col: [f32; 3]) -> Canvas44x32 {
-        let mut cv = Canvas44x32::new();
+    fn build_scroll_canvas(&self, text: &str, t: f32, col: [f32; 3]) -> TextCanvas {
+        let mut cv = TextCanvas::new();
         let msg = if text.trim().is_empty() { "9800X3D" } else { text.trim() };
-        let scale = 2;
-        let msg_w = (msg.chars().count() as i32) * 4 * scale;
-        let span = msg_w + CW as i32;
-        let offset = ((t * 16.0) as i32).rem_euclid(span.max(1));
-        let x0 = CW as i32 - offset;
-        cv.draw_text_3x5(msg, x0, 11, scale, col);
+        let scale = 4.4f32;
+        let msg_w = TextCanvas::measure_5x7(msg) * scale;
+        let span = (msg_w + 68.0).max(1.0);
+        let offset = (t * 26.0).rem_euclid(span);
+        let x0 = 66.0 - offset;
+        let y0 = (64.0 - 7.0 * scale) * 0.5;
+        cv.draw_text_5x7_scaled(msg, x0, y0, scale, col);
         cv
     }
 }
@@ -1819,5 +1905,53 @@ mod tests {
 
         let outside = compute_clipped_blt_rects(-300, -300, 100, 100, 64, 64, bounds);
         assert!(outside.is_none());
+    }
+
+    #[test]
+    fn chunky_5x7_font_covers_alphanumerics_and_renders_crisp_text() {
+        for ch in ('0'..='9').chain('A'..='Z') {
+            let (w, rows) = glyph_5x7(ch);
+            assert!((4..=5).contains(&w));
+            assert!(rows.iter().any(|&r| r != 0), "empty glyph for {ch}");
+        }
+
+        let mut renderer = MatrixRenderer::new();
+        for angle in [45, 225] {
+            let cfg_tel = MatrixConfig {
+                enabled: true,
+                mode: MatrixMode::Telemetry,
+                rotation_deg: angle,
+                brightness_pct: 100,
+                telemetry_source: MatrixTelemetrySource::Clock,
+                ..Default::default()
+            };
+            let grid_tel = renderer.render_grid(&cfg_tel, &SensorSnapshot::default());
+            let lit_tel = grid_tel
+                .iter()
+                .flatten()
+                .filter(|px| px[0] > 20 || px[1] > 20 || px[2] > 20)
+                .count();
+            assert!(lit_tel > 25, "expected chunky telemetry LEDs at {angle}°, got {lit_tel}");
+
+            let cfg_scr = MatrixConfig {
+                enabled: true,
+                mode: MatrixMode::ScrollingText,
+                rotation_deg: angle,
+                brightness_pct: 100,
+                custom_text: "9800X3D".to_string(),
+                ..Default::default()
+            };
+            let grid_scr = renderer.render_grid(&cfg_scr, &SensorSnapshot::default());
+            // At t~0 text enters from right; verify build_scroll_canvas centered text has lit pixels
+            let cv = renderer.build_scroll_canvas(&cfg_scr.custom_text, 1.5, [1.0, 0.2, 0.2]);
+            let lit_cv = cv
+                .px
+                .iter()
+                .flatten()
+                .filter(|px| px[0] > 0.1 || px[1] > 0.1 || px[2] > 0.1)
+                .count();
+            assert!(lit_cv > 200, "expected chunky scroll canvas pixels, got {lit_cv}");
+            let _ = grid_scr;
+        }
     }
 }
