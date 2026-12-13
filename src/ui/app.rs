@@ -1,9 +1,13 @@
-use crate::config::{AuraMode, AuraSpeed, PerformanceMode, TvWakeMethod};
+use crate::config::{AuraMode, AuraSpeed, MatrixMode, MatrixTelemetrySource, PerformanceMode, TvWakeMethod};
 use crate::controller::{Controller, UiSignal};
 use crate::hardware::controllers::{
     ControllerKind, ControllerTransport, MAX_BT_CONTROLLERS, MAX_TOTAL_CONTROLLERS,
 };
 use crate::hardware::haptics;
+use crate::hardware::matrix::{
+    discover_armoury_crate_gifs, physical_led_norm, pick_media_file_dialog, rotate_to_upright,
+    LED_MAP, MATRIX_COLS, MATRIX_ROWS,
+};
 use crate::hardware::mobo::{MoboFan, MoboWmiStatus};
 use crate::hardware::power::{self, CPU_BOOST_MODES};
 use crate::hardware::services;
@@ -14,6 +18,7 @@ use crate::logger;
 use crate::ui::fan_chart::fan_curve_editor;
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Shape, Stroke, Ui, Vec2, ViewportCommand};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +32,7 @@ const ROG_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 enum Tab {
     Control,
     FansPower,
+    Matrix,
     Controllers,
     Updates,
     Extra,
@@ -43,6 +49,7 @@ pub struct GHelperApp {
     service_feedback: String,
     updates_only_new: bool,
     update_section_open: HashMap<String, bool>,
+    matrix_media_presets: Vec<PathBuf>,
     theme_applied: Option<bool>,
     snapped_once: bool,
     relaunch_pending: bool,
@@ -61,6 +68,7 @@ impl GHelperApp {
             service_feedback: String::new(),
             updates_only_new: false,
             update_section_open: HashMap::new(),
+            matrix_media_presets: discover_armoury_crate_gifs(),
             theme_applied: None,
             snapped_once: false,
             relaunch_pending: is_relaunch,
@@ -266,9 +274,10 @@ impl GHelperApp {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let tabs: [(Tab, &str); 6] = [
+            let tabs: [(Tab, &str); 7] = [
                 (Tab::Control, "Control"),
                 (Tab::FansPower, "Fans+Power"),
+                (Tab::Matrix, "Matrix"),
                 (Tab::Controllers, "Controllers"),
                 (Tab::Updates, &updates_label),
                 (Tab::Extra, "Extra"),
@@ -567,25 +576,357 @@ impl GHelperApp {
             }
 
             ui.separator();
+            let mx_info = self.ctrl.matrix.info();
             ui.horizontal(|ui| {
-                ui.strong("ROG RYUO III AIO:");
-                if self.ctrl.aio.is_detected() {
-                    ui.colored_label(ROG_GREEN, RichText::new("Detected (0B05:1A51)").small());
+                ui.strong("RYUO III Pixel Matrix:");
+                if mx_info.is_ready() {
+                    ui.colored_label(ROG_GREEN, RichText::new("22×16 Ready").small());
+                } else if mx_info.is_detected() {
+                    ui.colored_label(ROG_AMBER, RichText::new("HID Only").small());
                 } else {
                     ui.weak("Not detected");
                 }
-                if let Some(rpm) = snap.mobo.aio_pump_rpm {
-                    ui.separator();
-                    ui.label(format!("Pump: {rpm} RPM"));
-                }
+                ui.weak(format!(
+                    "{} • {}°",
+                    cfg.matrix.mode.label(),
+                    cfg.matrix.rotation_deg
+                ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Pump Curve ->").clicked() {
-                        self.selected_fan = MoboFan::AioPump;
-                        self.tab = Tab::FansPower;
+                    if ui.small_button("Matrix ->").clicked() {
+                        self.tab = Tab::Matrix;
+                    }
+                    let mut en = cfg.matrix.enabled;
+                    if ui.checkbox(&mut en, "On").changed() {
+                        let mut c = self.ctrl.config.lock();
+                        c.matrix.enabled = en;
+                        let _ = c.save();
                     }
                 });
             });
         });
+    }
+
+    fn draw_matrix_tab(&mut self, ui: &mut Ui) {
+        let mut m_cfg = self.ctrl.config.lock().matrix.clone();
+        let mut dirty = false;
+        let info = self.ctrl.matrix.info();
+        let preview = self.ctrl.matrix_preview.lock().clone();
+        let (media_dims, media_err) = self.ctrl.matrix_media_status.lock().clone();
+
+        // 1. Live Circular 22x16 LED Preview & Power/Status
+        Self::section_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Left: Circular bezel preview rotated into upright case orientation
+                let size = 166.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let center = rect.center();
+                let radius = size * 0.46;
+
+                painter.circle_filled(center, radius + 4.0, Color32::from_rgb(10, 12, 16));
+                painter.circle_stroke(
+                    center,
+                    radius + 4.0,
+                    Stroke::new(1.5_f32, Color32::from_rgb(56, 62, 78)),
+                );
+                painter.text(
+                    Pos2::new(center.x, rect.top() + 8.0),
+                    egui::Align2::CENTER_TOP,
+                    "TOP ↑",
+                    FontId::proportional(9.5),
+                    ROG_CYAN,
+                );
+
+                for r in 0..MATRIX_ROWS {
+                    for c in 0..MATRIX_COLS {
+                        if LED_MAP[r][c] == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = physical_led_norm(c, r);
+                        let (ux, uy) = rotate_to_upright(nx, ny, m_cfg.rotation_deg, m_cfg.flip_h);
+                        let pos = Pos2::new(center.x + ux * (radius * 0.84), center.y + uy * (radius * 0.84));
+                        let rgb = preview.grid[r][c];
+                        let is_lit = rgb[0] > 4 || rgb[1] > 4 || rgb[2] > 4;
+                        let col = if is_lit {
+                            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                        } else {
+                            Color32::from_rgb(28, 32, 42)
+                        };
+                        if is_lit {
+                            painter.circle_filled(
+                                pos,
+                                4.4,
+                                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 55),
+                            );
+                        }
+                        painter.circle_filled(pos, 2.5, col);
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                // Right: Status & Master Controls
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("RYUO III Pixel Matrix");
+                        if ui.checkbox(&mut m_cfg.enabled, "Enabled").changed() {
+                            dirty = true;
+                        }
+                    });
+                    if info.is_ready() {
+                        ui.colored_label(
+                            ROG_GREEN,
+                            RichText::new(format!(
+                                "HID + WinUSB Ready (0B05:1A51) • {} frames",
+                                info.frames_sent
+                            ))
+                            .small(),
+                        );
+                    } else if info.is_detected() {
+                        ui.colored_label(
+                            ROG_AMBER,
+                            RichText::new(format!(
+                                "Partial (HID={}, WinUSB={})",
+                                info.hid_detected, info.winusb_detected
+                            ))
+                            .small(),
+                        );
+                    } else {
+                        ui.weak("Hardware not detected (preview active)");
+                    }
+
+                    if let Some(ref err) = info.last_error {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(ROG_AMBER, RichText::new(err).small());
+                            if info.access_denied && ui.small_button("Services ->").clicked() {
+                                self.ctrl.refresh_services();
+                                self.tab = Tab::Extra;
+                            }
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut m_cfg.brightness_pct, 0..=100)
+                                .text("Brightness")
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut m_cfg.speed_pct, 10..=200)
+                                .text("Speed")
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("FPS:");
+                        for &fps in &[15u8, 20, 30] {
+                            if ui.selectable_label(m_cfg.fps == fps, format!("{fps}")).clicked() {
+                                m_cfg.fps = fps;
+                                dirty = true;
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 2. Mounting Angle Calibration (0° - 359°)
+        Self::section_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Panel Orientation");
+                ui.weak("Adjust until 'Align ↑ Test' points straight up in your case.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let align_active = m_cfg.enabled && m_cfg.mode == MatrixMode::AlignCalibration;
+                    let btn = egui::Button::new(
+                        RichText::new("Align ↑ Test")
+                            .small()
+                            .color(if align_active { Color32::WHITE } else { ui.visuals().text_color() }),
+                    )
+                    .fill(if align_active {
+                        ROG_CYAN
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    });
+                    if ui.add(btn).clicked() {
+                        m_cfg.enabled = true;
+                        m_cfg.mode = MatrixMode::AlignCalibration;
+                        dirty = true;
+                    }
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut m_cfg.rotation_deg, 0..=359)
+                            .text("Angle")
+                            .suffix("°"),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+                for delta in [-45, -5, -1, 1, 5, 45] {
+                    let lbl = if delta > 0 {
+                        format!("+{delta}°")
+                    } else {
+                        format!("{delta}°")
+                    };
+                    if ui.small_button(lbl).clicked() {
+                        m_cfg.rotation_deg = (m_cfg.rotation_deg + delta).rem_euclid(360);
+                        dirty = true;
+                    }
+                }
+                if ui.checkbox(&mut m_cfg.flip_h, "Flip H").changed() {
+                    dirty = true;
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Presets:");
+                for deg in [0, 45, 90, 135, 180, 225, 270, 315] {
+                    if ui
+                        .selectable_label(m_cfg.rotation_deg == deg, format!("{deg}°"))
+                        .clicked()
+                    {
+                        m_cfg.rotation_deg = deg;
+                        dirty = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 3. Effects & Custom Animations
+        Self::section_card(ui, |ui| {
+            ui.strong("Animation & Effects");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for mode in MatrixMode::ALL {
+                    let active = m_cfg.mode == mode;
+                    if ui.selectable_label(active, mode.label()).clicked() {
+                        m_cfg.mode = mode;
+                        if mode != MatrixMode::Off {
+                            m_cfg.enabled = true;
+                        }
+                        dirty = true;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Primary:");
+                if ui.color_edit_button_srgb(&mut m_cfg.color_primary).changed() {
+                    dirty = true;
+                }
+                ui.add_space(10.0);
+                ui.label("Secondary:");
+                if ui.color_edit_button_srgb(&mut m_cfg.color_secondary).changed() {
+                    dirty = true;
+                }
+            });
+
+            match m_cfg.mode {
+                MatrixMode::Telemetry => {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Telemetry:");
+                        for src in MatrixTelemetrySource::ALL {
+                            if ui
+                                .selectable_label(m_cfg.telemetry_source == src, src.label())
+                                .clicked()
+                            {
+                                m_cfg.telemetry_source = src;
+                                dirty = true;
+                            }
+                        }
+                    });
+                }
+                MatrixMode::ScrollingText => {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Banner Text:");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut m_cfg.custom_text).desired_width(220.0))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+                }
+                MatrixMode::CustomMedia => {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("GIF / Image:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut m_cfg.media_path)
+                                    .desired_width(240.0)
+                                    .hint_text("Select a .gif, .png, .jpg, or .bmp..."),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui.button("Browse...").clicked() {
+                            if let Some(chosen) = pick_media_file_dialog() {
+                                m_cfg.media_path = chosen;
+                                m_cfg.enabled = true;
+                                dirty = true;
+                            }
+                        }
+                    });
+                    if let Some((w, h, frames)) = media_dims {
+                        ui.colored_label(
+                            ROG_GREEN,
+                            RichText::new(format!("Loaded: {w}×{h}, {frames} frame(s)")).small(),
+                        );
+                    } else if let Some(ref err) = media_err {
+                        ui.colored_label(ROG_AMBER, RichText::new(err).small());
+                    }
+                    if !self.matrix_media_presets.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("Armoury Crate GIFs:");
+                            for p in &self.matrix_media_presets {
+                                let name = p
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("anim.gif");
+                                let p_str = p.to_string_lossy().to_string();
+                                let sel = m_cfg.media_path == p_str;
+                                if ui.selectable_label(sel, name).clicked() {
+                                    m_cfg.media_path = p_str;
+                                    m_cfg.enabled = true;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        if dirty {
+            let mut c = self.ctrl.config.lock();
+            c.matrix = m_cfg;
+            c.ensure_profiles();
+            let _ = c.save();
+        }
     }
 
     fn draw_fans_power_tab(&mut self, ui: &mut Ui) {
@@ -1985,6 +2326,7 @@ impl eframe::App for GHelperApp {
                     .show(ui, |ui| match self.tab {
                     Tab::Control => self.draw_control_tab(ui),
                     Tab::FansPower => self.draw_fans_power_tab(ui),
+                    Tab::Matrix => self.draw_matrix_tab(ui),
                     Tab::Controllers => self.draw_controllers_tab(ui),
                     Tab::Updates => self.draw_updates_tab(ui),
                     Tab::Extra => self.draw_extra_tab(ui),
@@ -1992,7 +2334,8 @@ impl eframe::App for GHelperApp {
                 });
             });
 
-        // Repaint periodically so live telemetry stays fresh while visible
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // Repaint smoothly on Matrix tab for live circular LED preview; 500ms elsewhere
+        let refresh_ms = if self.tab == Tab::Matrix { 50 } else { 500 };
+        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 }

@@ -1,0 +1,1428 @@
+//! Native USB HID + WinUSB driver and 22×16 (255-LED) animation engine
+//! for the ASUS ROG RYUO III (`VID_0B05&PID_1A51`) front-panel LED pixel display.
+//!
+//! Wire protocol verified against `AacAIOFanHal_x64.dll` (`S452Mx`):
+//! - Control (`MI_01`, HID `0xFF72`, 65-byte reports):
+//!   - `[0xEC, 0x42, 0x01, 0x00, 0x00, ...]` (`setMatrixLEDSwitchMode`)
+//!   - `[0xEC, 0x7F, 0x04, 0x00, 0x03, 0x00, 0x00, ...]` (`setEnableFileTransfer`, 768B)
+//! - Pixel stream (`MI_00`, WinUSB `{1B98008E-2E40-4B17-8196-A5E64624CE06}`):
+//!   - 768-byte Bulk OUT write: 16 blocks × 48 bytes (16 R, 16 G, 16 B) for LEDs `1..=255` + 1 pad.
+//!   - Followed by 65-byte HID input ACK (`[0xEE, 0x40, 0x00, ...]`).
+
+use crate::config::{MatrixConfig, MatrixMode, MatrixTelemetrySource};
+use crate::hardware::aura::{enumerate_asus_hid, HidEndpoint};
+use crate::hardware::sensors::SensorSnapshot;
+use chrono::Local;
+use image::AnimationDecoder;
+use parking_lot::Mutex;
+use std::ffi::{c_void, OsStr};
+use std::fs;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows::core::{GUID, PCSTR, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING,
+    ERROR_SHARING_VIOLATION, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+
+pub const PID_ROG_RYUO_III: u16 = 0x1A51;
+pub const MATRIX_COLS: usize = 22;
+pub const MATRIX_ROWS: usize = 16;
+pub const MATRIX_LEDS: usize = 255;
+pub const MATRIX_PAYLOAD_BYTES: usize = 768;
+
+/// WinUSB device interface GUID for ROG RYUO III (`MI_00`).
+const GUID_S452_WINUSB: GUID = GUID::from_values(
+    0x1B98_008E,
+    0x2E40,
+    0x4B17,
+    [0x81, 0x96, 0xA5, 0xE6, 0x46, 0x24, 0xCE, 0x06],
+);
+
+/// Physical 22×16 circular LED index map (`1..=255` active LEDs, `0` = empty).
+pub const LED_MAP: [[u8; MATRIX_COLS]; MATRIX_ROWS] = [
+    [  0,  0,  0,  0,  0,  0,  0, 26,  0,  7,  4, 20, 49,  2,  0,  0,  0,  0,  0,  0,  0,  0],
+    [  0,  0,  0,  0,  0, 66, 14, 30, 42, 58, 23, 39, 36, 52, 18, 34,  1, 17,  0,  0,  0,  0],
+    [  0,  0,  0,  0, 86,102, 82, 98, 46, 62, 11, 27, 55,  8,  5, 21, 50,  3, 33,  0,  0,  0],
+    [  0,  0,  0,126,106,122,118, 71,114, 67, 15, 31, 43, 59, 24, 40, 37, 53, 19, 35,  0,  0],
+    [  0,  0,131,147, 79, 95, 75, 91, 87,103, 83, 99, 47, 63, 12, 28, 56,  9,  6, 22, 51,  0],
+    [  0,171,151,167,163,179,111,127,107,123,119, 72,115, 68, 16, 32, 44, 60, 25, 41, 38, 54],
+    [  0,191,187,140,183,136,132,148, 80, 96, 76, 92, 88,104, 84,100, 48, 64, 13, 29, 57, 10],
+    [  0,243,144,160,156,172,152,168,164,180,112,128,108,124,120, 73,116, 69, 65, 81, 45, 61],
+    [  0,231,196,212,176,192,188,141,184,137,133,149,129,145, 77, 93, 89,105, 85,101, 97,113],
+    [  0,250,247,200,228,244,193,209,157,173,153,169,165,181,161,177,109,125,121, 74,117, 70],
+    [  0,  0,203,219,216,232,197,213,225,241,189,142,185,138,134,150,130,146, 78, 94, 90,  0],
+    [  0,  0,253,206,235,251,248,201,229,245,194,210,158,174,154,170,166,182,162,178,110,  0],
+    [  0,  0,  0,  0,222,238,204,220,217,233,198,214,226,242,190,143,186,139,135,  0,  0,  0],
+    [  0,  0,  0,  0,208,224,254,207,236,252,249,202,230,246,195,211,159,175,155,  0,  0,  0],
+    [  0,  0,  0,  0,  0,  0,240,  0,223,239,205,221,218,234,199,215,227,  0,  0,  0,  0,  0],
+    [  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,255,  0,237,  0,  0,  0,  0,  0,  0,  0,  0,  0],
+];
+
+/// Packs 255 `[R, G, B]` LED values into the 768-byte planar 16-LED-block format expected by `S452Mx`.
+pub fn encode_matrix_payload(leds_rgb: &[[u8; 3]; MATRIX_LEDS]) -> [u8; MATRIX_PAYLOAD_BYTES] {
+    let mut padded = [[0u8; 3]; 256];
+    padded[..MATRIX_LEDS].copy_from_slice(leds_rgb);
+    let mut out = [0u8; MATRIX_PAYLOAD_BYTES];
+    for block in 0..16 {
+        let base_led = block * 16;
+        let base_off = block * 48;
+        for i in 0..16 {
+            let rgb = padded[base_led + i];
+            out[base_off + i] = rgb[0];
+            out[base_off + 16 + i] = rgb[1];
+            out[base_off + 32 + i] = rgb[2];
+        }
+    }
+    out
+}
+
+/// Converts a 22×16 `[R, G, B]` grid into the 255-LED indexed array using `LED_MAP`.
+pub fn grid_to_leds(grid: &[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]) -> [[u8; 3]; MATRIX_LEDS] {
+    let mut leds = [[0u8; 3]; MATRIX_LEDS];
+    for r in 0..MATRIX_ROWS {
+        for c in 0..MATRIX_COLS {
+            let id = LED_MAP[r][c];
+            if id > 0 {
+                leds[(id - 1) as usize] = grid[r][c];
+            }
+        }
+    }
+    leds
+}
+
+/// Normalized physical coordinates `(nx, ny)` in `[-1.0, 1.0]` (aspect-corrected circle).
+#[inline]
+pub fn physical_led_norm(col: usize, row: usize) -> (f32, f32) {
+    let nx = (col as f32 - 11.0) / 10.0;
+    let ny = (row as f32 - 7.5) / 7.5;
+    (nx, ny)
+}
+
+/// Rotates physical `(nx, ny)` by `angle_deg` into logical upright coordinates `(ux, uy)`,
+/// where `uy = -1.0` is straight UP in the user's PC case and `ux = +1.0` is straight RIGHT.
+#[inline]
+pub fn rotate_to_upright(nx: f32, ny: f32, angle_deg: i32, flip_h: bool) -> (f32, f32) {
+    let rad = (angle_deg.rem_euclid(360) as f32).to_radians();
+    let (s, c) = rad.sin_cos();
+    let mut ux = nx * c - ny * s;
+    let uy = nx * s + ny * c;
+    if flip_h {
+        ux = -ux;
+    }
+    (ux, uy)
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct MatrixInfo {
+    pub hid_detected: bool,
+    pub winusb_detected: bool,
+    pub hid_path: Option<String>,
+    pub winusb_path: Option<String>,
+    pub last_error: Option<String>,
+    pub frames_sent: u64,
+    pub access_denied: bool,
+}
+
+impl MatrixInfo {
+    pub fn is_ready(&self) -> bool {
+        self.hid_detected && self.winusb_detected
+    }
+
+    pub fn is_detected(&self) -> bool {
+        self.hid_detected || self.winusb_detected
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatrixPreviewFrame {
+    pub grid: [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS],
+}
+
+impl Default for MatrixPreviewFrame {
+    fn default() -> Self {
+        Self {
+            grid: [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS],
+        }
+    }
+}
+
+// ============================================================================
+// Dynamic winusb.dll FFI
+// ============================================================================
+
+#[repr(C)]
+#[derive(Default)]
+struct UsbInterfaceDescriptor {
+    b_length: u8,
+    b_descriptor_type: u8,
+    b_interface_number: u8,
+    b_alternate_setting: u8,
+    b_num_endpoints: u8,
+    b_interface_class: u8,
+    b_interface_sub_class: u8,
+    b_interface_protocol: u8,
+    i_interface: u8,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinUsbPipeInfo {
+    pipe_type: i32,
+    pipe_id: u8,
+    maximum_packet_size: u16,
+    interval: u8,
+}
+
+type FnWinUsbInitialize = unsafe extern "system" fn(HANDLE, *mut *mut c_void) -> i32;
+type FnWinUsbFree = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnWinUsbQueryInterfaceSettings =
+    unsafe extern "system" fn(*mut c_void, u8, *mut UsbInterfaceDescriptor) -> i32;
+type FnWinUsbQueryPipe =
+    unsafe extern "system" fn(*mut c_void, u8, u8, *mut WinUsbPipeInfo) -> i32;
+type FnWinUsbWritePipe =
+    unsafe extern "system" fn(*mut c_void, u8, *const u8, u32, *mut u32, *mut OVERLAPPED) -> i32;
+
+struct WinUsbApi {
+    module: HMODULE,
+    initialize: FnWinUsbInitialize,
+    free: FnWinUsbFree,
+    query_iface: FnWinUsbQueryInterfaceSettings,
+    query_pipe: FnWinUsbQueryPipe,
+    write_pipe: FnWinUsbWritePipe,
+}
+
+unsafe impl Send for WinUsbApi {}
+unsafe impl Sync for WinUsbApi {}
+
+impl WinUsbApi {
+    fn load() -> Option<Self> {
+        let w: Vec<u16> = OsStr::new("winusb.dll")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let module = unsafe { LoadLibraryW(PCWSTR(w.as_ptr())) }.ok()?;
+        unsafe {
+            let init = GetProcAddress(module, PCSTR(b"WinUsb_Initialize\0".as_ptr()))?;
+            let free = GetProcAddress(module, PCSTR(b"WinUsb_Free\0".as_ptr()))?;
+            let qi = GetProcAddress(module, PCSTR(b"WinUsb_QueryInterfaceSettings\0".as_ptr()))?;
+            let qp = GetProcAddress(module, PCSTR(b"WinUsb_QueryPipe\0".as_ptr()))?;
+            let wp = GetProcAddress(module, PCSTR(b"WinUsb_WritePipe\0".as_ptr()))?;
+            Some(Self {
+                module,
+                initialize: std::mem::transmute(init),
+                free: std::mem::transmute(free),
+                query_iface: std::mem::transmute(qi),
+                query_pipe: std::mem::transmute(qp),
+                write_pipe: std::mem::transmute(wp),
+            })
+        }
+    }
+}
+
+impl Drop for WinUsbApi {
+    fn drop(&mut self) {
+        if !self.module.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+fn enumerate_winusb_path() -> Option<String> {
+    let dev_info = unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_S452_WINUSB),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }
+    .ok()?;
+
+    let mut found = None;
+    let mut idx = 0u32;
+    loop {
+        let mut if_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(dev_info, None, &GUID_S452_WINUSB, idx, &mut if_data)
+        }
+        .is_err()
+        {
+            break;
+        }
+        idx += 1;
+
+        let mut req_size = 0u32;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, None, 0, Some(&mut req_size), None)
+        };
+        if req_size == 0 || req_size > 4096 {
+            continue;
+        }
+
+        let mut buf = vec![0u8; req_size as usize];
+        let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        unsafe {
+            (*detail).cbSize = if size_of::<usize>() == 8 { 8 } else { 6 };
+        }
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, Some(detail), req_size, None, None)
+        }
+        .is_err()
+        {
+            continue;
+        }
+
+        let path_ptr = unsafe { (*detail).DevicePath.as_ptr() };
+        let path_len = unsafe {
+            let mut l = 0usize;
+            while *path_ptr.add(l) != 0 && l < 1024 {
+                l += 1;
+            }
+            l
+        };
+        let path = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path_ptr, path_len) });
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("vid_0b05") && lower.contains("pid_1a51") {
+            found = Some(path);
+            break;
+        }
+    }
+
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+    }
+    found
+}
+
+fn open_overlapped_device(path: &str) -> Result<HANDLE, u32> {
+    let w: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    };
+    match h {
+        Ok(handle) if handle != INVALID_HANDLE_VALUE => Ok(handle),
+        Ok(_) => Err(unsafe { GetLastError().0 }),
+        Err(e) => Err(e.code().0 as u32),
+    }
+}
+
+struct MatrixSession {
+    hid_handle: HANDLE,
+    hid_event: HANDLE,
+    usb_handle: HANDLE,
+    winusb_handle: *mut c_void,
+    bulk_out_pipe: u8,
+    initialized: bool,
+}
+
+unsafe impl Send for MatrixSession {}
+
+impl MatrixSession {
+    fn close(&mut self, api: &WinUsbApi) {
+        if !self.winusb_handle.is_null() {
+            unsafe {
+                let _ = (api.free)(self.winusb_handle);
+            }
+            self.winusb_handle = std::ptr::null_mut();
+        }
+        if !self.usb_handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.usb_handle);
+            }
+            self.usb_handle = INVALID_HANDLE_VALUE;
+        }
+        if !self.hid_handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.hid_handle);
+            }
+            self.hid_handle = INVALID_HANDLE_VALUE;
+        }
+        if !self.hid_event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.hid_event);
+            }
+            self.hid_event = INVALID_HANDLE_VALUE;
+        }
+        self.initialized = false;
+    }
+
+    fn write_hid_65(&self, pkt: &[u8; 65]) -> Result<(), String> {
+        let mut ov = OVERLAPPED {
+            hEvent: self.hid_event,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        let ok = unsafe { WriteFile(self.hid_handle, Some(pkt), Some(&mut written), Some(&mut ov)) };
+        if ok.is_err() {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(format!("HID write error (0x{:08X})", err.0));
+            }
+            let wait = unsafe { WaitForSingleObject(self.hid_event, 200) };
+            if wait != WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = CancelIoEx(self.hid_handle, Some(&ov));
+                }
+                return Err("HID write timeout".to_string());
+            }
+            unsafe { GetOverlappedResult(self.hid_handle, &ov, &mut written, false) }
+                .map_err(|e| format!("HID write overlapped failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn read_hid_65_timeout(&self, timeout_ms: u32) -> Result<[u8; 65], String> {
+        let mut buf = [0u8; 65];
+        let mut ov = OVERLAPPED {
+            hEvent: self.hid_event,
+            ..Default::default()
+        };
+        let mut read = 0u32;
+        let ok = unsafe { ReadFile(self.hid_handle, Some(&mut buf), Some(&mut read), Some(&mut ov)) };
+        if ok.is_err() {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(format!("HID read error (0x{:08X})", err.0));
+            }
+            let wait = unsafe { WaitForSingleObject(self.hid_event, timeout_ms) };
+            if wait != WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = CancelIoEx(self.hid_handle, Some(&ov));
+                }
+                return Err("HID ACK timeout".to_string());
+            }
+            unsafe { GetOverlappedResult(self.hid_handle, &ov, &mut read, false) }
+                .map_err(|e| format!("HID read overlapped failed: {e}"))?;
+        }
+        Ok(buf)
+    }
+}
+
+pub struct MatrixControl {
+    winusb: Option<WinUsbApi>,
+    hid_endpoint: Option<HidEndpoint>,
+    winusb_path: Option<String>,
+    session: Mutex<Option<MatrixSession>>,
+    state: Mutex<MatrixInfo>,
+}
+
+impl MatrixControl {
+    pub fn detect() -> Self {
+        let eps = enumerate_asus_hid(Some(PID_ROG_RYUO_III));
+        let hid_endpoint = eps
+            .iter()
+            .find(|e| e.usage_page >= 0xFF00)
+            .cloned()
+            .or_else(|| eps.into_iter().next());
+        let winusb_path = enumerate_winusb_path();
+        let winusb = WinUsbApi::load();
+
+        let info = MatrixInfo {
+            hid_detected: hid_endpoint.is_some(),
+            winusb_detected: winusb_path.is_some() && winusb.is_some(),
+            hid_path: hid_endpoint.as_ref().map(|e| e.path.clone()),
+            winusb_path: winusb_path.clone(),
+            last_error: None,
+            frames_sent: 0,
+            access_denied: false,
+        };
+
+        if info.is_ready() {
+            crate::log_info!("ROG RYUO III 22x16 Pixel Matrix detected (HID + WinUSB 0B05:1A51)");
+        } else if info.is_detected() {
+            crate::log_info!(
+                "ROG RYUO III partially detected (HID={}, WinUSB={})",
+                info.hid_detected,
+                info.winusb_detected
+            );
+        } else {
+            crate::log_info!("ROG RYUO III (0B05:1A51) not detected");
+        }
+
+        Self {
+            winusb,
+            hid_endpoint,
+            winusb_path,
+            session: Mutex::new(None),
+            state: Mutex::new(info),
+        }
+    }
+
+    pub fn info(&self) -> MatrixInfo {
+        self.state.lock().clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_detected(&self) -> bool {
+        self.state.lock().is_detected()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state.lock().is_ready()
+    }
+
+    fn format_open_error(code: u32, label: &str) -> (String, bool) {
+        let win32 = code & 0xFFFF;
+        if win32 == ERROR_ACCESS_DENIED.0 || win32 == ERROR_SHARING_VIOLATION.0 {
+            (
+                format!("{label} busy (stop LightingService in Extra -> Services)"),
+                true,
+            )
+        } else {
+            (format!("{label} open failed (err 0x{code:08X})"), false)
+        }
+    }
+
+    fn ensure_session(&self, api: &WinUsbApi) -> Result<(), String> {
+        let mut guard = self.session.lock();
+        if let Some(ref sess) = *guard {
+            if sess.initialized {
+                return Ok(());
+            }
+        }
+        if let Some(mut old) = guard.take() {
+            old.close(api);
+        }
+
+        let hid_path = self
+            .hid_endpoint
+            .as_ref()
+            .map(|e| e.path.as_str())
+            .ok_or_else(|| "RYUO III HID endpoint not found".to_string())?;
+        let usb_path = self
+            .winusb_path
+            .as_deref()
+            .ok_or_else(|| "RYUO III WinUSB endpoint not found".to_string())?;
+
+        let hid_handle = open_overlapped_device(hid_path).map_err(|code| {
+            let (msg, denied) = Self::format_open_error(code, "HID");
+            let mut st = self.state.lock();
+            st.last_error = Some(msg.clone());
+            st.access_denied = denied;
+            msg
+        })?;
+
+        let hid_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+            Ok(ev) => ev,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(hid_handle);
+                }
+                return Err(format!("CreateEventW failed: {e}"));
+            }
+        };
+
+        let usb_handle = match open_overlapped_device(usb_path) {
+            Ok(h) => h,
+            Err(code) => {
+                unsafe {
+                    let _ = CloseHandle(hid_event);
+                    let _ = CloseHandle(hid_handle);
+                }
+                let (msg, denied) = Self::format_open_error(code, "WinUSB");
+                let mut st = self.state.lock();
+                st.last_error = Some(msg.clone());
+                st.access_denied = denied;
+                return Err(msg);
+            }
+        };
+
+        let mut winusb_handle: *mut c_void = std::ptr::null_mut();
+        if unsafe { (api.initialize)(usb_handle, &mut winusb_handle) } == 0 || winusb_handle.is_null() {
+            let code = unsafe { GetLastError().0 };
+            unsafe {
+                let _ = CloseHandle(usb_handle);
+                let _ = CloseHandle(hid_event);
+                let _ = CloseHandle(hid_handle);
+            }
+            let msg = format!("WinUsb_Initialize failed (err 0x{code:08X})");
+            self.state.lock().last_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        let mut iface = UsbInterfaceDescriptor::default();
+        let mut bulk_out_pipe = None;
+        if unsafe { (api.query_iface)(winusb_handle, 0, &mut iface) } != 0 {
+            for i in 0..iface.b_num_endpoints {
+                let mut pipe = WinUsbPipeInfo::default();
+                if unsafe { (api.query_pipe)(winusb_handle, 0, i, &mut pipe) } != 0
+                    && (pipe.pipe_id & 0x80) == 0
+                {
+                    bulk_out_pipe = Some(pipe.pipe_id);
+                    break;
+                }
+            }
+        }
+
+        let Some(bulk_out_pipe) = bulk_out_pipe else {
+            unsafe {
+                let _ = (api.free)(winusb_handle);
+                let _ = CloseHandle(usb_handle);
+                let _ = CloseHandle(hid_event);
+                let _ = CloseHandle(hid_handle);
+            }
+            let msg = "WinUSB Bulk OUT pipe not found".to_string();
+            self.state.lock().last_error = Some(msg.clone());
+            return Err(msg);
+        };
+
+        let mut sess = MatrixSession {
+            hid_handle,
+            hid_event,
+            usb_handle,
+            winusb_handle,
+            bulk_out_pipe,
+            initialized: false,
+        };
+
+        // 1. Switch Matrix LED mode (0xEC 0x42 0x01 0x00 0x00)
+        let mut pkt_mode = [0u8; 65];
+        pkt_mode[0] = 0xEC;
+        pkt_mode[1] = 0x42;
+        pkt_mode[2] = 0x01;
+        if let Err(e) = sess.write_hid_65(&pkt_mode) {
+            sess.close(api);
+            self.state.lock().last_error = Some(e.clone());
+            return Err(e);
+        }
+        let _ = sess.read_hid_65_timeout(120);
+
+        // 2. Enable file/frame transfer (0xEC 0x7F 0x04, payload_size = 768 LE)
+        let mut pkt_xfer = [0u8; 65];
+        pkt_xfer[0] = 0xEC;
+        pkt_xfer[1] = 0x7F;
+        pkt_xfer[2] = 0x04;
+        pkt_xfer[3..7].copy_from_slice(&(MATRIX_PAYLOAD_BYTES as u32).to_le_bytes());
+        if let Err(e) = sess.write_hid_65(&pkt_xfer) {
+            sess.close(api);
+            self.state.lock().last_error = Some(e.clone());
+            return Err(e);
+        }
+        let _ = sess.read_hid_65_timeout(120);
+
+        sess.initialized = true;
+        *guard = Some(sess);
+        {
+            let mut st = self.state.lock();
+            st.last_error = None;
+            st.access_denied = false;
+        }
+        Ok(())
+    }
+
+    pub fn send_frame(&self, leds_rgb: &[[u8; 3]; MATRIX_LEDS]) -> Result<(), String> {
+        let api = self
+            .winusb
+            .as_ref()
+            .ok_or_else(|| "winusb.dll not available".to_string())?;
+        self.ensure_session(api)?;
+
+        let payload = encode_matrix_payload(leds_rgb);
+        let mut guard = self.session.lock();
+        let Some(ref mut sess) = *guard else {
+            return Err("Matrix session closed".to_string());
+        };
+
+        let mut transferred = 0u32;
+        let ok = unsafe {
+            (api.write_pipe)(
+                sess.winusb_handle,
+                sess.bulk_out_pipe,
+                payload.as_ptr(),
+                payload.len() as u32,
+                &mut transferred,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || transferred != payload.len() as u32 {
+            let code = unsafe { GetLastError().0 };
+            sess.close(api);
+            *guard = None;
+            let msg = format!("WinUsb_WritePipe failed (err 0x{code:08X}, sent {transferred})");
+            self.state.lock().last_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        match sess.read_hid_65_timeout(350) {
+            Ok(ack) if ack[0] == 0xEE && ack[1] == 0x40 && ack[2] == 0x00 => {
+                let mut st = self.state.lock();
+                st.frames_sent = st.frames_sent.saturating_add(1);
+                st.last_error = None;
+                st.access_denied = false;
+                Ok(())
+            }
+            Ok(ack) => {
+                // Non-fatal unexpected ACK code; keep session alive unless transfers fail.
+                let mut st = self.state.lock();
+                st.frames_sent = st.frames_sent.saturating_add(1);
+                st.last_error = Some(format!(
+                    "Unexpected ACK {:02X} {:02X} {:02X}",
+                    ack[0], ack[1], ack[2]
+                ));
+                Ok(())
+            }
+            Err(e) => {
+                sess.close(api);
+                *guard = None;
+                self.state.lock().last_error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    pub fn send_blackout(&self) {
+        if self.is_ready() {
+            let zeros = [[0u8; 3]; MATRIX_LEDS];
+            let _ = self.send_frame(&zeros);
+        }
+        self.close_session();
+    }
+
+    pub fn close_session(&self) {
+        if let Some(ref api) = self.winusb {
+            if let Some(mut sess) = self.session.lock().take() {
+                sess.close(api);
+            }
+        }
+    }
+}
+
+impl Drop for MatrixControl {
+    fn drop(&mut self) {
+        self.close_session();
+    }
+}
+
+// ============================================================================
+// Media (GIF / PNG / JPG / BMP) Loader + Armoury Crate Auto-Discovery
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct MediaFrame {
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedMedia {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<MediaFrame>,
+}
+
+pub fn load_media(path: &str) -> Result<LoadedMedia, String> {
+    let p = Path::new(path.trim());
+    if !p.exists() {
+        return Err("File not found".to_string());
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "gif" {
+        let file = fs::File::open(p).map_err(|e| format!("Open GIF: {e}"))?;
+        let decoder =
+            image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))
+                .map_err(|e| format!("GIF decode: {e}"))?;
+        let raw_frames = decoder
+            .into_frames()
+            .collect_frames()
+            .map_err(|e| format!("GIF frames: {e}"))?;
+        if raw_frames.is_empty() {
+            return Err("GIF contains 0 frames".to_string());
+        }
+        let (w, h) = raw_frames[0].buffer().dimensions();
+        let frames = raw_frames
+            .into_iter()
+            .map(|f| {
+                let (num, den) = f.delay().numer_denom_ms();
+                let delay_ms = if den == 0 { 50 } else { (num / den).max(20) };
+                MediaFrame {
+                    rgba: f.into_buffer().into_raw(),
+                    delay_ms,
+                }
+            })
+            .collect();
+        Ok(LoadedMedia {
+            path: path.to_string(),
+            width: w,
+            height: h,
+            frames,
+        })
+    } else {
+        let img = image::open(p).map_err(|e| format!("Image open: {e}"))?.to_rgba8();
+        let (w, h) = img.dimensions();
+        Ok(LoadedMedia {
+            path: path.to_string(),
+            width: w,
+            height: h,
+            frames: vec![MediaFrame {
+                rgba: img.into_raw(),
+                delay_ms: 1000,
+            }],
+        })
+    }
+}
+
+pub fn discover_armoury_crate_gifs() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(local_app) = std::env::var("LOCALAPPDATA") else {
+        return found;
+    };
+    let pkgs = PathBuf::from(local_app).join("Packages");
+    let Ok(entries) = fs::read_dir(&pkgs) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("B9ECED6F.ArmouryCrate_") {
+            continue;
+        }
+        let dir = entry
+            .path()
+            .join("LocalState")
+            .join("MatrixDeviceData")
+            .join("ROG RYUO III_0")
+            .join("ApplyImageData");
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.is_file() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "gif" | "png" | "jpg" | "jpeg" | "bmp") {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+pub fn pick_media_file_dialog() -> Option<String> {
+    let filter: Vec<u16> = "GIF & Images (*.gif;*.png;*.jpg;*.bmp)\0*.gif;*.png;*.jpg;*.bmp\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 1024];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if !ok.as_bool() {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let s = String::from_utf16_lossy(&file_buf[..len]);
+    if s.is_empty() { None } else { Some(s) }
+}
+
+// ============================================================================
+// 22×16 Animation Engine + Supersampled 3×5 Pixel Font + Arbitrary Rotation
+// ============================================================================
+
+const CW: usize = 44;
+const CH: usize = 32;
+
+struct Canvas44x32 {
+    px: [[[f32; 3]; CW]; CH],
+}
+
+impl Canvas44x32 {
+    fn new() -> Self {
+        Self {
+            px: [[[0.0; 3]; CW]; CH],
+        }
+    }
+
+    fn set(&mut self, x: i32, y: i32, rgb: [f32; 3]) {
+        if x >= 0 && x < CW as i32 && y >= 0 && y < CH as i32 {
+            self.px[y as usize][x as usize] = rgb;
+        }
+    }
+
+    fn draw_char_3x5(&mut self, ch: char, x0: i32, y0: i32, scale: i32, rgb: [f32; 3]) {
+        let rows = glyph_3x5(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..3 {
+                if (bits >> (2 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            self.set(x0 + (rx as i32) * scale + sx, y0 + (ry as i32) * scale + sy, rgb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_text_3x5(&mut self, text: &str, x0: i32, y0: i32, scale: i32, rgb: [f32; 3]) {
+        let step = 4 * scale;
+        let mut x = x0;
+        for ch in text.chars() {
+            self.draw_char_3x5(ch, x, y0, scale, rgb);
+            x += step;
+        }
+    }
+
+    fn sample_bilinear(&self, ux: f32, uy: f32) -> [f32; 3] {
+        // Map logical unit circle [-1, 1] onto 44x32 canvas center (22.0, 16.0)
+        let fx = ux * 18.0 + 21.5;
+        let fy = uy * 13.5 + 15.5;
+        if fx < -0.5 || fy < -0.5 || fx > (CW as f32 - 0.5) || fy > (CH as f32 - 0.5) {
+            return [0.0, 0.0, 0.0];
+        }
+        let x0 = (fx.floor() as i32).clamp(0, CW as i32 - 1) as usize;
+        let y0 = (fy.floor() as i32).clamp(0, CH as i32 - 1) as usize;
+        let x1 = (x0 + 1).min(CW - 1);
+        let y1 = (y0 + 1).min(CH - 1);
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            let a = self.px[y0][x0][ch] * (1.0 - tx) + self.px[y0][x1][ch] * tx;
+            let b = self.px[y1][x0][ch] * (1.0 - tx) + self.px[y1][x1][ch] * tx;
+            out[ch] = a * (1.0 - ty) + b * ty;
+        }
+        out
+    }
+}
+
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b111],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
+        'R' => [0b111, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '°' => [0b010, 0b101, 0b010, 0b000, 0b000],
+        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        _ => [0; 5],
+    }
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32;
+    let f = h - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match i.rem_euclid(6) {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+fn rgb_u8_to_f32(c: [u8; 3]) -> [f32; 3] {
+    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+}
+
+fn sample_media_bilinear(media: &LoadedMedia, frame_idx: usize, ux: f32, uy: f32) -> [f32; 3] {
+    let frame = &media.frames[frame_idx % media.frames.len()];
+    let w = media.width as f32;
+    let h = media.height as f32;
+    if w < 1.0 || h < 1.0 {
+        return [0.0; 3];
+    }
+    let fx = ((ux * 0.5 + 0.5) * (w - 1.0)).clamp(0.0, w - 1.0);
+    let fy = ((uy * 0.5 + 0.5) * (h - 1.0)).clamp(0.0, h - 1.0);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(media.width - 1);
+    let y1 = (y0 + 1).min(media.height - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let get_px = |x: u32, y: u32| -> [f32; 3] {
+        let i = ((y * media.width + x) * 4) as usize;
+        if i + 3 >= frame.rgba.len() {
+            return [0.0; 3];
+        }
+        let a = frame.rgba[i + 3] as f32 / 255.0;
+        [
+            (frame.rgba[i] as f32 / 255.0) * a,
+            (frame.rgba[i + 1] as f32 / 255.0) * a,
+            (frame.rgba[i + 2] as f32 / 255.0) * a,
+        ]
+    };
+
+    let p00 = get_px(x0, y0);
+    let p10 = get_px(x1, y0);
+    let p01 = get_px(x0, y1);
+    let p11 = get_px(x1, y1);
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let top = p00[c] * (1.0 - tx) + p10[c] * tx;
+        let bot = p01[c] * (1.0 - tx) + p11[c] * tx;
+        out[c] = top * (1.0 - ty) + bot * ty;
+    }
+    out
+}
+
+pub struct MatrixRenderer {
+    start: Instant,
+    loaded_media: Option<LoadedMedia>,
+    media_error: Option<String>,
+    media_frame_idx: usize,
+    media_frame_started: Instant,
+}
+
+impl MatrixRenderer {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            loaded_media: None,
+            media_error: None,
+            media_frame_idx: 0,
+            media_frame_started: now,
+        }
+    }
+
+    pub fn media_status(&self) -> (Option<(u32, u32, usize)>, Option<String>) {
+        let info = self
+            .loaded_media
+            .as_ref()
+            .map(|m| (m.width, m.height, m.frames.len()));
+        (info, self.media_error.clone())
+    }
+
+    pub fn sync_media(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            self.loaded_media = None;
+            self.media_error = None;
+            return;
+        }
+        if self.loaded_media.as_ref().map(|m| m.path.as_str()) == Some(trimmed) {
+            return;
+        }
+        match load_media(trimmed) {
+            Ok(m) => {
+                self.loaded_media = Some(m);
+                self.media_error = None;
+                self.media_frame_idx = 0;
+                self.media_frame_started = Instant::now();
+            }
+            Err(e) => {
+                self.loaded_media = None;
+                self.media_error = Some(e);
+            }
+        }
+    }
+
+    pub fn render_grid(
+        &mut self,
+        cfg: &MatrixConfig,
+        snap: &SensorSnapshot,
+    ) -> [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
+        let mut grid = [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];
+        if !cfg.enabled || cfg.mode == MatrixMode::Off {
+            return grid;
+        }
+
+        if cfg.mode == MatrixMode::CustomMedia {
+            self.sync_media(&cfg.media_path);
+            if let Some(ref media) = self.loaded_media {
+                if media.frames.len() > 1 {
+                    let delay = media.frames[self.media_frame_idx % media.frames.len()].delay_ms;
+                    let scaled_delay =
+                        ((delay as f32) * (100.0 / cfg.speed_pct.max(10) as f32)).max(15.0) as u64;
+                    if self.media_frame_started.elapsed() >= Duration::from_millis(scaled_delay) {
+                        self.media_frame_idx = (self.media_frame_idx + 1) % media.frames.len();
+                        self.media_frame_started = Instant::now();
+                    }
+                }
+            }
+        }
+
+        let t = self.start.elapsed().as_secs_f32() * (cfg.speed_pct as f32 / 100.0);
+        let brightness = (cfg.brightness_pct as f32 / 100.0).clamp(0.0, 1.0).powf(1.6);
+        let p_col = rgb_u8_to_f32(cfg.color_primary);
+        let s_col = rgb_u8_to_f32(cfg.color_secondary);
+
+        let canvas = match cfg.mode {
+            MatrixMode::Telemetry => Some(self.build_telemetry_canvas(cfg, snap, t, p_col, s_col)),
+            MatrixMode::ScrollingText => Some(self.build_scroll_canvas(&cfg.custom_text, t, p_col)),
+            _ => None,
+        };
+
+        for r in 0..MATRIX_ROWS {
+            for c in 0..MATRIX_COLS {
+                if LED_MAP[r][c] == 0 {
+                    continue;
+                }
+                let (nx, ny) = physical_led_norm(c, r);
+                let (ux, uy) = rotate_to_upright(nx, ny, cfg.rotation_deg, cfg.flip_h);
+
+                let rgb = match cfg.mode {
+                    MatrixMode::Off => [0.0; 3],
+                    MatrixMode::AlignCalibration => sample_align_calibration(ux, uy),
+                    MatrixMode::StaticColor => p_col,
+                    MatrixMode::Breathing => {
+                        let pulse = 0.15 + 0.85 * (0.5 + 0.5 * (t * 2.2).sin());
+                        [p_col[0] * pulse, p_col[1] * pulse, p_col[2] * pulse]
+                    }
+                    MatrixMode::RainbowSpiral => {
+                        let angle = uy.atan2(ux) / std::f32::consts::TAU;
+                        let rad = (ux * ux + uy * uy).sqrt();
+                        hsv_to_rgb(angle + rad * 0.45 - t * 0.35, 1.0, 1.0)
+                    }
+                    MatrixMode::Plasma => {
+                        let v1 = (ux * 3.2 + t * 1.4).sin();
+                        let v2 = (uy * 3.2 - t * 1.1).sin();
+                        let v3 = ((ux + uy) * 2.5 + t * 0.9).sin();
+                        let v = (v1 + v2 + v3 + 3.0) / 6.0;
+                        [
+                            p_col[0] * v + s_col[0] * (1.0 - v),
+                            p_col[1] * v + s_col[1] * (1.0 - v),
+                            p_col[2] * v + s_col[2] * (1.0 - v),
+                        ]
+                    }
+                    MatrixMode::MatrixRain => sample_matrix_rain(ux, uy, t, p_col),
+                    MatrixMode::Fire => sample_fire(ux, uy, t),
+                    MatrixMode::Radar => sample_radar(ux, uy, t, p_col, s_col),
+                    MatrixMode::Starfield => sample_starfield(ux, uy, t, s_col),
+                    MatrixMode::Telemetry | MatrixMode::ScrollingText => {
+                        canvas.as_ref().map_or([0.0; 3], |cv| cv.sample_bilinear(ux, uy))
+                    }
+                    MatrixMode::CustomMedia => self
+                        .loaded_media
+                        .as_ref()
+                        .map_or([0.0; 3], |m| sample_media_bilinear(m, self.media_frame_idx, ux, uy)),
+                };
+
+                grid[r][c] = [
+                    (rgb[0].clamp(0.0, 1.0) * brightness * 255.0).round() as u8,
+                    (rgb[1].clamp(0.0, 1.0) * brightness * 255.0).round() as u8,
+                    (rgb[2].clamp(0.0, 1.0) * brightness * 255.0).round() as u8,
+                ];
+            }
+        }
+        grid
+    }
+
+    fn build_telemetry_canvas(
+        &self,
+        cfg: &MatrixConfig,
+        snap: &SensorSnapshot,
+        t: f32,
+        p_col: [f32; 3],
+        s_col: [f32; 3],
+    ) -> Canvas44x32 {
+        let mut cv = Canvas44x32::new();
+        let src = match cfg.telemetry_source {
+            MatrixTelemetrySource::Cycle => match ((t / 3.5) as usize) % 4 {
+                0 => MatrixTelemetrySource::CpuTemp,
+                1 => MatrixTelemetrySource::GpuTemp,
+                2 => MatrixTelemetrySource::CpuPower,
+                _ => MatrixTelemetrySource::Clock,
+            },
+            other => other,
+        };
+
+        let (top_lbl, val_txt, val_col) = match src {
+            MatrixTelemetrySource::CpuTemp => (
+                "CPU".to_string(),
+                snap.cpu
+                    .temp_c
+                    .map(|v| format!("{:.0}°", v))
+                    .unwrap_or_else(|| "--°".into()),
+                p_col,
+            ),
+            MatrixTelemetrySource::GpuTemp => (
+                "GPU".to_string(),
+                snap.gpu
+                    .as_ref()
+                    .and_then(|g| g.temp_c)
+                    .map(|v| format!("{:.0}°", v))
+                    .unwrap_or_else(|| "--°".into()),
+                [0.2, 0.9, 0.55],
+            ),
+            MatrixTelemetrySource::CpuPower => (
+                "PPT".to_string(),
+                snap.cpu
+                    .ppt_w
+                    .map(|v| format!("{:.0}W", v))
+                    .unwrap_or_else(|| "--W".into()),
+                s_col,
+            ),
+            MatrixTelemetrySource::Clock | MatrixTelemetrySource::Cycle => {
+                let now = Local::now();
+                ("TIME".to_string(), now.format("%H:%M").to_string(), [1.0, 1.0, 1.0])
+            }
+        };
+
+        let top_w = (top_lbl.chars().count() as i32) * 4 - 1;
+        cv.draw_text_3x5(&top_lbl, (CW as i32 - top_w) / 2, 4, 1, s_col);
+
+        let scale = if val_txt.chars().count() <= 3 { 2 } else { 1 };
+        let val_w = (val_txt.chars().count() as i32) * 4 * scale - scale;
+        let val_y = if scale == 2 { 13 } else { 15 };
+        cv.draw_text_3x5(&val_txt, (CW as i32 - val_w) / 2, val_y, scale, val_col);
+        cv
+    }
+
+    fn build_scroll_canvas(&self, text: &str, t: f32, col: [f32; 3]) -> Canvas44x32 {
+        let mut cv = Canvas44x32::new();
+        let msg = if text.trim().is_empty() { "9800X3D" } else { text.trim() };
+        let scale = 2;
+        let msg_w = (msg.chars().count() as i32) * 4 * scale;
+        let span = msg_w + CW as i32;
+        let offset = ((t * 16.0) as i32).rem_euclid(span.max(1));
+        let x0 = CW as i32 - offset;
+        cv.draw_text_3x5(msg, x0, 11, scale, col);
+        cv
+    }
+}
+
+/// Calibration test pattern: white/cyan UP arrow (`uy < 0`), red bottom bar (`uy > 0`), green RIGHT dot (`ux > 0`).
+fn sample_align_calibration(ux: f32, uy: f32) -> [f32; 3] {
+    // Bottom red horizon bar
+    if uy > 0.55 && uy < 0.78 && ux.abs() < 0.55 {
+        return [1.0, 0.12, 0.12];
+    }
+    // Right green marker dot
+    if (ux - 0.65).abs() < 0.16 && uy.abs() < 0.16 {
+        return [0.15, 1.0, 0.3];
+    }
+    // Vertical UP arrow shaft + head
+    if ux.abs() < 0.11 && uy > -0.78 && uy < 0.42 {
+        return [1.0, 1.0, 1.0];
+    }
+    if uy >= -0.82 && uy <= -0.22 && ux.abs() <= (uy + 0.85) * 0.95 {
+        return [0.22, 0.85, 1.0];
+    }
+    [0.03, 0.03, 0.05]
+}
+
+fn sample_matrix_rain(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
+    let col_idx = ((ux + 1.0) * 6.0).floor() as i32;
+    let seed = ((col_idx * 73 + 19) & 0xFF) as f32 / 255.0;
+    let speed = 0.7 + seed * 0.9;
+    let head_y = ((t * speed + seed * 3.7).rem_euclid(2.6)) - 1.3;
+    let dist = head_y - uy;
+    if (0.0..0.95).contains(&dist) {
+        let tail = (1.0 - dist / 0.95).powf(2.0);
+        if dist < 0.14 {
+            [0.85, 1.0, 0.85]
+        } else {
+            [
+                (col[0] * 0.3 + 0.15) * tail,
+                (col[1] * 0.3 + 0.85) * tail,
+                (col[2] * 0.3 + 0.35) * tail,
+            ]
+        }
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn sample_fire(ux: f32, uy: f32, t: f32) -> [f32; 3] {
+    // uy = +1 is bottom (hottest), uy = -1 is top (tips)
+    let height = ((1.0 - uy) * 0.5).clamp(0.0, 1.0);
+    let flicker = 0.65
+        + 0.35
+            * ((ux * 5.0 + t * 5.2).sin() * (uy * 4.0 + t * 7.1).cos()
+                + (ux * 9.0 - t * 6.0).sin())
+            * 0.5;
+    let intensity = ((1.0 - height * 0.92) * flicker).clamp(0.0, 1.0);
+    let r = (intensity * 1.4).min(1.0);
+    let g = (intensity - 0.35).max(0.0) * 1.3;
+    let b = (intensity - 0.78).max(0.0) * 1.8;
+    [r, g.min(1.0), b.min(1.0)]
+}
+
+fn sample_radar(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [f32; 3] {
+    let r = (ux * ux + uy * uy).sqrt();
+    let ang = uy.atan2(ux);
+    let sweep = (t * 2.6).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    let diff = (sweep - ang).rem_euclid(std::f32::consts::TAU);
+    let beam = if diff < 1.1 { (1.0 - diff / 1.1).powf(2.2) } else { 0.0 };
+    let ring = if (r - 0.82).abs() < 0.09 { 0.28 } else { 0.0 };
+    [
+        s_col[0] * beam + p_col[0] * ring,
+        s_col[1] * beam + p_col[1] * ring,
+        s_col[2] * beam + p_col[2] * ring,
+    ]
+}
+
+fn sample_starfield(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
+    let r = (ux * ux + uy * uy).sqrt();
+    let ang = ((uy.atan2(ux) / std::f32::consts::TAU + 0.5) * 16.0).floor() as i32;
+    let seed = ((ang * 97 + 31) & 0xFF) as f32 / 255.0;
+    let star_r = ((t * (0.55 + seed * 0.45) + seed * 2.0).rem_euclid(1.05)) + 0.05;
+    let ang_center = ((ang as f32 + 0.5) / 16.0 - 0.5) * std::f32::consts::TAU;
+    let sx = star_r * ang_center.cos();
+    let sy = star_r * ang_center.sin();
+    let d = ((ux - sx).powi(2) + (uy - sy).powi(2)).sqrt();
+    let glow = (1.0 - d / 0.19).max(0.0).powf(2.0) * (r.min(1.0));
+    [col[0] * glow + glow * 0.4, col[1] * glow + glow * 0.4, col[2] * glow + glow * 0.4]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn led_map_covers_1_through_255_uniquely() {
+        let mut seen = [false; 256];
+        let mut count = 0usize;
+        for row in LED_MAP {
+            for id in row {
+                if id != 0 {
+                    assert!(!seen[id as usize], "duplicate LED id {id}");
+                    seen[id as usize] = true;
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, MATRIX_LEDS);
+        for id in 1..=255 {
+            assert!(seen[id], "missing LED id {id}");
+        }
+    }
+
+    #[test]
+    fn encode_payload_packs_16_rgb_planar_blocks() {
+        let mut leds = [[0u8; 3]; MATRIX_LEDS];
+        leds[0] = [11, 22, 33]; // LED #1 (block 0, idx 0)
+        leds[16] = [44, 55, 66]; // LED #17 (block 1, idx 0)
+        leds[254] = [77, 88, 99]; // LED #255 (block 15, idx 14)
+
+        let payload = encode_matrix_payload(&leds);
+        assert_eq!(payload[0], 11);
+        assert_eq!(payload[16], 22);
+        assert_eq!(payload[32], 33);
+
+        assert_eq!(payload[48], 44);
+        assert_eq!(payload[64], 55);
+        assert_eq!(payload[80], 66);
+
+        let b15 = 15 * 48;
+        assert_eq!(payload[b15 + 14], 77);
+        assert_eq!(payload[b15 + 16 + 14], 88);
+        assert_eq!(payload[b15 + 32 + 14], 99);
+        // Pad slot 256 must be zero
+        assert_eq!(payload[b15 + 15], 0);
+        assert_eq!(payload[b15 + 31], 0);
+        assert_eq!(payload[b15 + 47], 0);
+    }
+
+    #[test]
+    fn rotation_preserves_unit_radius_and_rotates_90_deg() {
+        let (ux, uy) = rotate_to_upright(0.0, -1.0, 90, false);
+        assert!((ux - 1.0).abs() < 1e-5);
+        assert!(uy.abs() < 1e-5);
+    }
+
+    #[test]
+    fn renderer_produces_non_empty_align_frame() {
+        let mut renderer = MatrixRenderer::new();
+        let cfg = MatrixConfig {
+            enabled: true,
+            mode: MatrixMode::AlignCalibration,
+            rotation_deg: 45,
+            brightness_pct: 100,
+            ..Default::default()
+        };
+        let grid = renderer.render_grid(&cfg, &SensorSnapshot::default());
+        let lit = grid
+            .iter()
+            .flatten()
+            .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
+            .count();
+        assert!(lit > 10, "expected lit pixels in AlignCalibration, got {lit}");
+    }
+}

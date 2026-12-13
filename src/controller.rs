@@ -1,10 +1,12 @@
-use crate::config::{AppConfig, FanCurve, PerformanceMode};
-use crate::hardware::aio::AioControl;
+use crate::config::{AppConfig, FanCurve, MatrixMode, PerformanceMode};
 use crate::hardware::aura::AuraControl;
 use crate::hardware::controllers::{self, ControllerKind, ControllerRoster};
 use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::gpu::GpuControl;
 use crate::hardware::haptics;
+use crate::hardware::matrix::{
+    grid_to_leds, MatrixControl, MatrixPreviewFrame, MatrixRenderer,
+};
 use crate::hardware::mobo::{MoboControl, MoboFan};
 use crate::hardware::power;
 use crate::hardware::ryzen::RyzenControl;
@@ -42,7 +44,9 @@ pub struct Controller {
     pub mobo: Arc<MoboControl>,
     pub gpu: Arc<GpuControl>,
     pub aura: Arc<AuraControl>,
-    pub aio: Arc<AioControl>,
+    pub matrix: Arc<MatrixControl>,
+    pub matrix_preview: Arc<Mutex<MatrixPreviewFrame>>,
+    pub matrix_media_status: Arc<Mutex<(Option<(u32, u32, usize)>, Option<String>)>>,
     pub sys_info: SystemInfo,
     pub config: Arc<Mutex<AppConfig>>,
     pub sensors: Arc<Mutex<SensorSnapshot>>,
@@ -97,7 +101,7 @@ impl Controller {
             .join()
             .expect("hw-init panicked");
         let aura = Arc::new(AuraControl::detect());
-        let aio = Arc::new(AioControl::detect());
+        let matrix = Arc::new(MatrixControl::detect());
         let config = Arc::new(Mutex::new(AppConfig::load()));
         let sensors_snap = Arc::new(Mutex::new(sensors_snap));
         let display_info = Arc::new(Mutex::new(display::find_primary_display()));
@@ -111,7 +115,9 @@ impl Controller {
             mobo,
             gpu,
             aura,
-            aio,
+            matrix,
+            matrix_preview: Arc::new(Mutex::new(MatrixPreviewFrame::default())),
+            matrix_media_status: Arc::new(Mutex::new((None, None))),
             sys_info,
             config,
             sensors: sensors_snap,
@@ -219,6 +225,53 @@ impl Controller {
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                     }
+                }
+            })
+            .ok();
+
+        // 3. ROG RYUO III 22x16 Pixel Matrix Animator
+        let ctrl_mx = Arc::clone(self);
+        let stop_mx = Arc::clone(&self.stop);
+        std::thread::Builder::new()
+            .name("matrix-animator".into())
+            .spawn(move || {
+                let mut renderer = MatrixRenderer::new();
+                let mut was_active = false;
+                let mut last_hw_retry = Instant::now() - Duration::from_secs(10);
+
+                while !stop_mx.load(Ordering::Relaxed) {
+                    let m_cfg = ctrl_mx.config.lock().matrix.clone();
+                    let active = m_cfg.enabled && m_cfg.mode != MatrixMode::Off;
+
+                    if active {
+                        let snap = ctrl_mx.sensors.lock().clone();
+                        let grid = renderer.render_grid(&m_cfg, &snap);
+                        *ctrl_mx.matrix_preview.lock() = MatrixPreviewFrame { grid };
+                        *ctrl_mx.matrix_media_status.lock() = renderer.media_status();
+
+                        if ctrl_mx.matrix.is_ready() {
+                            let info = ctrl_mx.matrix.info();
+                            if info.last_error.is_none() || last_hw_retry.elapsed() >= Duration::from_secs(3) {
+                                let leds = grid_to_leds(&grid);
+                                if ctrl_mx.matrix.send_frame(&leds).is_err() {
+                                    last_hw_retry = Instant::now();
+                                }
+                            }
+                        }
+                        was_active = true;
+                        let fps = m_cfg.fps.clamp(5, 30) as u64;
+                        std::thread::sleep(Duration::from_millis((1000 / fps).max(16)));
+                    } else {
+                        if was_active {
+                            *ctrl_mx.matrix_preview.lock() = MatrixPreviewFrame::default();
+                            ctrl_mx.matrix.send_blackout();
+                            was_active = false;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                if was_active {
+                    ctrl_mx.matrix.send_blackout();
                 }
             })
             .ok();

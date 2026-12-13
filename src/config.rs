@@ -339,6 +339,124 @@ impl Default for TvWakeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatrixMode {
+    Off,
+    AlignCalibration,
+    StaticColor,
+    Breathing,
+    RainbowSpiral,
+    Plasma,
+    MatrixRain,
+    Fire,
+    Radar,
+    Starfield,
+    Telemetry,
+    ScrollingText,
+    CustomMedia,
+}
+
+impl MatrixMode {
+    pub const ALL: [MatrixMode; 13] = [
+        MatrixMode::Off,
+        MatrixMode::AlignCalibration,
+        MatrixMode::StaticColor,
+        MatrixMode::Breathing,
+        MatrixMode::RainbowSpiral,
+        MatrixMode::Plasma,
+        MatrixMode::MatrixRain,
+        MatrixMode::Fire,
+        MatrixMode::Radar,
+        MatrixMode::Starfield,
+        MatrixMode::Telemetry,
+        MatrixMode::ScrollingText,
+        MatrixMode::CustomMedia,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MatrixMode::Off => "Off",
+            MatrixMode::AlignCalibration => "Align ↑ Test",
+            MatrixMode::StaticColor => "Static Color",
+            MatrixMode::Breathing => "Breathing",
+            MatrixMode::RainbowSpiral => "Rainbow Spiral",
+            MatrixMode::Plasma => "Plasma Wave",
+            MatrixMode::MatrixRain => "Matrix Rain",
+            MatrixMode::Fire => "Fire / Ember",
+            MatrixMode::Radar => "Radar Sweep",
+            MatrixMode::Starfield => "Starfield",
+            MatrixMode::Telemetry => "Live Telemetry",
+            MatrixMode::ScrollingText => "Scrolling Text",
+            MatrixMode::CustomMedia => "Custom GIF / Image",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatrixTelemetrySource {
+    Cycle,
+    CpuTemp,
+    GpuTemp,
+    CpuPower,
+    Clock,
+}
+
+impl MatrixTelemetrySource {
+    pub const ALL: [MatrixTelemetrySource; 5] = [
+        MatrixTelemetrySource::Cycle,
+        MatrixTelemetrySource::CpuTemp,
+        MatrixTelemetrySource::GpuTemp,
+        MatrixTelemetrySource::CpuPower,
+        MatrixTelemetrySource::Clock,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MatrixTelemetrySource::Cycle => "Auto Cycle",
+            MatrixTelemetrySource::CpuTemp => "CPU Temp (°C)",
+            MatrixTelemetrySource::GpuTemp => "GPU Temp (°C)",
+            MatrixTelemetrySource::CpuPower => "CPU Power (W)",
+            MatrixTelemetrySource::Clock => "Clock (HH:MM)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MatrixConfig {
+    pub enabled: bool,
+    pub mode: MatrixMode,
+    pub rotation_deg: i32,
+    pub flip_h: bool,
+    pub brightness_pct: u8,
+    pub speed_pct: u8,
+    pub fps: u8,
+    pub color_primary: [u8; 3],
+    pub color_secondary: [u8; 3],
+    pub telemetry_source: MatrixTelemetrySource,
+    pub custom_text: String,
+    pub media_path: String,
+}
+
+impl Default for MatrixConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: MatrixMode::RainbowSpiral,
+            rotation_deg: 45,
+            flip_h: false,
+            brightness_pct: 75,
+            speed_pct: 60,
+            fps: 20,
+            color_primary: [235, 38, 60],
+            color_secondary: [56, 189, 248],
+            telemetry_source: MatrixTelemetrySource::Cycle,
+            custom_text: "9800X3D".to_string(),
+            media_path: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -351,6 +469,9 @@ pub struct AppConfig {
     pub aura_speed: AuraSpeed,
     pub aura_color: [u8; 3],
     pub windows_dynamic_lighting: bool,
+
+    // ROG RYUO III 22x16 Front-Panel Pixel Matrix (0B05:1A51)
+    pub matrix: MatrixConfig,
 
     // System & UI
     pub disable_aspm: bool,
@@ -382,6 +503,7 @@ impl Default for AppConfig {
             aura_speed: AuraSpeed::Normal,
             aura_color: [235, 38, 60], // ROG crimson
             windows_dynamic_lighting: false,
+            matrix: MatrixConfig::default(),
             disable_aspm: false,
             disable_standby_net: false,
             clamp_fan_grid: false,
@@ -441,6 +563,10 @@ impl AppConfig {
                 .or_insert_with(|| ModeProfile::default_for(mode));
         }
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
+        self.matrix.rotation_deg = self.matrix.rotation_deg.rem_euclid(360);
+        self.matrix.brightness_pct = self.matrix.brightness_pct.min(100);
+        self.matrix.speed_pct = self.matrix.speed_pct.clamp(10, 200);
+        self.matrix.fps = self.matrix.fps.clamp(5, 30);
     }
 
     pub fn profile(&self, mode: PerformanceMode) -> &ModeProfile {

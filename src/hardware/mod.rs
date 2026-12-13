@@ -1,9 +1,9 @@
-pub mod aio;
 pub mod aura;
 pub mod controllers;
 pub mod display;
 pub mod gpu;
 pub mod haptics;
+pub mod matrix;
 pub mod mobo;
 pub mod power;
 pub mod ryzen;

@@ -6,12 +6,12 @@ mod hardware;
 mod logger;
 mod ui;
 
-use config::{AppConfig, PerformanceMode};
+use config::{AppConfig, MatrixMode, PerformanceMode};
 use controller::{Controller, WINDOW_TITLE};
-use hardware::aio::AioControl;
 use hardware::aura::{self, AuraControl};
 use hardware::display;
 use hardware::gpu::GpuControl;
+use hardware::matrix::{grid_to_leds, MatrixControl, MatrixRenderer};
 use hardware::mobo::MoboControl;
 use hardware::ryzen::RyzenControl;
 use hardware::sensors::SystemInfo;
@@ -90,16 +90,23 @@ fn main() {
                 }
                 return;
             }
+            "--matrix-test" | "matrix-test" => {
+                attach_parent_console();
+                let angle_override = args.get(1).and_then(|s| s.parse::<i32>().ok());
+                run_matrix_test(angle_override);
+                return;
+            }
             "--help" | "-h" => {
                 attach_parent_console();
                 println!(
                     "g-helper-x3d {}\n\
                      Usage:\n  \
-                     g-helper-x3d                   Launch GUI + system tray\n  \
-                     g-helper-x3d --minimized       Start hidden in system tray\n  \
-                     g-helper-x3d --mode <m>        Set silent|balanced|turbo & exit\n  \
-                     g-helper-x3d --wake-tv         Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
-                     g-helper-x3d --info            Print live 9800X3D desktop diagnostics",
+                     g-helper-x3d                     Launch GUI + system tray\n  \
+                     g-helper-x3d --minimized         Start hidden in system tray\n  \
+                     g-helper-x3d --mode <m>          Set silent|balanced|turbo & exit\n  \
+                     g-helper-x3d --wake-tv           Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
+                     g-helper-x3d --matrix-test [deg] Send RYUO III 22x16 Align test frame & exit\n  \
+                     g-helper-x3d --info              Print live 9800X3D desktop diagnostics",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;
@@ -208,13 +215,39 @@ fn run_cli_mode(name: &str) {
     println!("Set mode to {}", mode.label());
 }
 
+fn run_matrix_test(angle_override: Option<i32>) {
+    let mut cfg = AppConfig::load().matrix;
+    cfg.enabled = true;
+    cfg.mode = MatrixMode::AlignCalibration;
+    if let Some(deg) = angle_override {
+        cfg.rotation_deg = deg.rem_euclid(360);
+    }
+    let matrix = MatrixControl::detect();
+    let info = matrix.info();
+    println!(
+        "RYUO III Matrix: HID={} WinUSB={} angle={}°",
+        info.hid_detected, info.winusb_detected, cfg.rotation_deg
+    );
+    if !matrix.is_ready() {
+        eprintln!("Matrix hardware not ready (missing HID or WinUSB endpoint).");
+        return;
+    }
+    let mut renderer = MatrixRenderer::new();
+    let grid = renderer.render_grid(&cfg, &hardware::sensors::SensorSnapshot::default());
+    let leds = grid_to_leds(&grid);
+    match matrix.send_frame(&leds) {
+        Ok(()) => println!("Sent AlignCalibration frame OK (255 LEDs, 768 bytes)."),
+        Err(e) => eprintln!("Matrix send_frame failed: {e}"),
+    }
+}
+
 fn run_diagnostics() {
     let info = SystemInfo::detect();
     let ryzen = RyzenControl::new();
     let mobo = MoboControl::new();
     let gpu = GpuControl::new();
     let aura = AuraControl::detect();
-    let aio = AioControl::detect();
+    let matrix = MatrixControl::detect();
     let disp = display::find_primary_display();
     let hids = aura::enumerate_asus_hid(None);
 
@@ -259,9 +292,16 @@ fn run_diagnostics() {
         "Aura MB HID  : {}",
         if aura.is_connected() { "Connected (0B05:19AF)" } else { "Not detected" }
     );
+    let mx = matrix.info();
     println!(
-        "ROG RYUO III : {}",
-        if aio.is_detected() { "Detected (0B05:1A51)" } else { "Not detected" }
+        "RYUO III Matrix: {}",
+        if mx.is_ready() {
+            "Ready (HID + WinUSB 0B05:1A51, 22x16 255-LED)"
+        } else if mx.is_detected() {
+            "Partial (0B05:1A51)"
+        } else {
+            "Not detected"
+        }
     );
     println!(
         "DualSense    : {}",
