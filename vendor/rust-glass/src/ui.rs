@@ -510,8 +510,8 @@ impl<'a> Ui<'a> {
         (out, ui.content.size())
     }
 
-    /// Groups the widgets added in `f` on a rounded, nearly opaque card. Cards
-    /// are content, not glass: glass belongs on floating controls.
+    /// Groups the widgets added in `f` on a rounded card (curved liquid glass
+    /// when `Theme::liquid_cards` is enabled, or flat fill otherwise).
     pub fn card<R>(&mut self, f: impl FnOnce(&mut Ui) -> R) -> R {
         let id = self.next_id();
         let w = self.available_width();
@@ -519,26 +519,61 @@ impl<'a> Ui<'a> {
         let start = self.cursor + vec2(0.0, gap);
         let h = self.size_of(id.with("card")).y;
         let r = Rect::from_min_size(start, vec2(w, h));
-        let a = self.ctx.theme.card_opacity.clamp(0.0, 1.0);
-        let fill = if self.surface.darkness() > 0.5 {
-            Color::gray(0.11).alpha(a)
+        if self.ctx.theme.liquid_cards && !self.ctx.theme.reduce_transparency && h > 1.0 {
+            let a = self.ctx.theme.card_opacity.clamp(0.05, 1.0);
+            let mut m = self.ctx.theme.thick;
+            m.blur = (m.blur * 0.65).clamp(4.0, 16.0);
+            m.shadow = (m.shadow * 0.45).min(0.16);
+            m.rim = (m.rim * 0.92).max(0.45);
+            m.rim_width = 1.15;
+            m.tint = if self.surface.darkness() > 0.5 {
+                Some(Color::rgba(0.09, 0.11, 0.16, (a * 0.58).clamp(0.08, 0.72)))
+            } else {
+                Some(Color::rgba(0.98, 0.99, 1.0, (a * 0.62).clamp(0.12, 0.78)))
+            };
+            let mut g = Glass::new(r, Corner::Radius(20.0), m);
+            self.ctx.prepare_glass(id.with("card_glass"), &mut g, false);
+            if !self.ctx.theme.reduce_motion && self.ctx.theme.liquidity > 0.05 {
+                let hovered = self.ctx.input.pointer.is_some_and(|p| r.contains(p));
+                let hov = self.ctx.animate_bool(
+                    id.with("card_glow"),
+                    hovered,
+                    crate::animation::Tuning::new(0.24, 1.0),
+                );
+                let glow_id = id.with("card_glow_pos");
+                if hovered {
+                    if let Some(p) = self.ctx.input.pointer {
+                        self.ctx.set(glow_id, p);
+                    }
+                }
+                if hov > 0.005 {
+                    let pos: Vec2 = self.ctx.try_get(glow_id).unwrap_or_else(|| r.center());
+                    g.glow = Some((pos, hov * 0.18 * self.ctx.theme.liquidity));
+                }
+            }
+            self.painter().glass(&g);
         } else {
-            Color::white(a)
-        };
-        let border = if self.surface.darkness() > 0.5 {
-            Color::white((0.12 * a.max(0.35)).min(0.18))
-        } else {
-            Color::black((0.08 * a.max(0.35)).min(0.14))
-        };
-        {
-            let mut p = self.painter();
-            p.fill(r, 20.0, fill);
-            p.stroke(r, 20.0, 1.0, border);
+            let a = self.ctx.theme.card_opacity.clamp(0.0, 1.0);
+            let fill = if self.surface.darkness() > 0.5 {
+                Color::gray(0.11).alpha(a)
+            } else {
+                Color::white(a)
+            };
+            let border = if self.surface.darkness() > 0.5 {
+                Color::white((0.12 * a.max(0.35)).min(0.18))
+            } else {
+                Color::black((0.08 * a.max(0.35)).min(0.14))
+            };
+            {
+                let mut p = self.painter();
+                p.fill(r, 20.0, fill);
+                p.stroke(r, 20.0, 1.0, border);
+            }
         }
         let max = Rect { min: start + vec2(18.0, 16.0), max: vec2(start.x + w - 18.0, self.max_rect.max.y) };
         let mut ui = self.sub(id, max, Dir::Vertical);
         let out = f(&mut ui);
-        let used = ui.content.height() + 32.0;
+        let used = ui.content.size().y + 32.0;
         self.remember(id.with("card"), vec2(w, used));
         self.allocate(vec2(w, used));
         out

@@ -400,7 +400,16 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         let toward = mix(vec3f(0.0), vec3f(1.0), g.tint.z);
         c = mix(c, toward, band * band * mix(0.05, 0.0, g.tint.z) * op);
 
-        // The specular rim: a fine line that fades softly into the body.
+        // Curved-bevel liquid shoulder sheen & caustic specular reflection,
+        // visible even over transparent backgrounds.
+        let bevel_w = max(g.inner_height * 0.35, 1.5 * G.ppp);
+        let shoulder_t = (depth - g.inner_height * 0.42) / bevel_w;
+        let shoulder = exp(-shoulder_t * shoulder_t);
+        let caustic = shoulder * (0.20 * pow(near, 1.8) + 0.34 * pow(far, 1.3)) * clamp(g.rim, 0.0, 1.2) * op;
+        c = mix(c, vec3f(1.0), clamp(caustic * mix(0.65, 0.48, g.tint.z), 0.0, 0.38));
+
+        // The specular rim: a fine line that fades softly into the body,
+        // with subtle chromatic Fresnel dispersion along curved edges.
         let rw = max(g.rim_width, 0.9);
         let line = gauss((sd - rw * 0.55) / (rw * 0.68));
         let soft = exp(-max(sd, 0.0) / (rw * 3.2));
@@ -408,7 +417,11 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         let halo = exp(-depth / max(2.0 * G.ppp, 0.8)) * min(g.inner_glow * 2.4, 0.6) * smoothstep(0.0, 0.5, far);
         let dir = (1.0 - 0.9 * g.dark_edge) * pow(near, 1.6) + pow(far, 1.2);
         let key = g.rim_base + (1.0 - g.rim_base) * min(dir, 1.0);
-        let rim_rgb = mix(vec3f(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3f(1.0)), 0.25);
+        let phase = n.x * 1.45 - n.y * 1.15 + facing * 0.85;
+        let prism = vec3f(0.5 + 0.5 * cos(phase), 0.5 + 0.5 * cos(phase + 2.094), 0.5 + 0.5 * cos(phase + 4.188));
+        let prism_amt = clamp(g.dispersion * 2.2, 0.0, 0.55) * (0.45 + 0.55 * abs(n.x * n.y));
+        var rim_rgb = mix(vec3f(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3f(1.0)), 0.25);
+        rim_rgb = mix(rim_rgb, prism * 0.55 + vec3f(0.45), prism_amt);
         let rim_a = clamp(g.rim * (key * profile + dir * halo), 0.0, 1.0) * op;
         c = mix(c, rim_rgb, rim_a);
 
@@ -422,8 +435,9 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
             c = mix(c, vec3f(1.0), clamp(w * mix(0.42, 0.30, g.tint.z) + w * profile * 0.6, 0.0, 1.0) * op);
         }
 
-        let frost_a = clamp(0.18 + (g.face_lo + (1.0 - g.face_hi)) * 0.55, 0.16, 0.82);
-        let body_a = clamp(max(max(ta, rim_a), frost_a), 0.0, 1.0);
+        let frost_a = clamp(0.14 + (g.face_lo + (1.0 - g.face_hi)) * 0.52, 0.12, 0.80);
+        let spec_a = clamp(rim_a + caustic * 0.65 + g.glow * 0.25, 0.0, 1.0);
+        let body_a = clamp(max(max(ta, spec_a), frost_a), 0.0, 1.0);
         let glass_a = mix(body_a, 1.0, bg_a);
         let fade = smoothstep(0.0, 0.25, op);
         let a = cov * fade * glass_a;

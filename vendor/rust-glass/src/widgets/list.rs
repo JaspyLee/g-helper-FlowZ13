@@ -6,7 +6,7 @@ use crate::color::Color;
 use crate::context::{Cursor, Sense};
 use crate::geometry::{Rect, Vec2, vec2};
 use crate::icon::Icon;
-use crate::material::Corner;
+use crate::material::{Corner, Glass};
 use crate::text::{TextStyle, Weight};
 use crate::ui::Ui;
 
@@ -32,11 +32,27 @@ pub fn nav_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bo
     ui.ctx.set(id, spring);
     let (y, v) = (spring.value, spring.velocity / row);
     let accent = ui.ctx.theme.accent.lerp(Color::WHITE, 0.35 * ui.surface.darkness());
-    // The highlight stretches along its way.
-    let s = (v.abs() * 0.9).min(9.0);
-    let hl = Rect::from_min_size(vec2(ui.cursor.x, top + y), vec2(w, h)).expand2(vec2(-s * 0.2, s * 0.35));
-    let c = ui.surface.strong_fill_color();
-    ui.painter().fill(hl, Corner::Capsule, c);
+    // The highlight stretches along its way like a sliding liquid droplet.
+    let liq = if ui.ctx.theme.reduce_motion { 0.0 } else { ui.ctx.theme.liquidity };
+    let s = (v.abs() * (0.9 + 1.1 * liq)).min(12.0);
+    let hl = Rect::from_min_size(vec2(ui.cursor.x, top + y), vec2(w, h)).expand2(vec2(-s * 0.22, s * 0.38));
+    if !ui.ctx.theme.reduce_transparency && liq > 0.05 {
+        let mut m = ui.ctx.theme.clear;
+        m.magnify = 1.0 + 0.05 * liq;
+        m.dispersion = (0.14 + 0.18 * liq).min(0.40);
+        m.corner_dispersion = 1.0;
+        m.rim = 0.85;
+        m.inner_glow = 0.24;
+        m.shadow = 0.14;
+        m.tint = Some(accent.alpha(if ui.surface.darkness() > 0.5 { 0.26 } else { 0.18 }));
+        let mut g = Glass::new(hl, Corner::Capsule, m);
+        ui.ctx.prepare_glass(id.with("pill"), &mut g, false);
+        g.brightness = (v.abs() * 0.04).min(0.12);
+        ui.painter().glass(&g);
+    } else {
+        let c = ui.surface.strong_fill_color();
+        ui.painter().fill(hl, Corner::Capsule, c);
+    }
     for (i, (icon, label)) in items.iter().enumerate() {
         let r = ui.allocate_response(vec2(w, h), Sense::Press);
         ui.ctx.focusable(r.id);

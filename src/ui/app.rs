@@ -166,6 +166,8 @@ impl GHelperApp {
         let (
             dark,
             tint,
+            liquidity,
+            liquid_cards,
             reduce_tr,
             reduce_mo,
             backdrop,
@@ -178,6 +180,8 @@ impl GHelperApp {
             (
                 c.dark_theme,
                 c.glass_tint,
+                c.glass_liquidity,
+                c.glass_liquid_cards,
                 c.glass_reduce_transparency,
                 c.glass_reduce_motion,
                 c.glass_backdrop,
@@ -190,6 +194,8 @@ impl GHelperApp {
         ctx.theme.dark = dark;
         ctx.theme.accent = ROG_RED;
         ctx.theme.glass_tint = tint;
+        ctx.theme.liquid_cards = liquid_cards;
+        ctx.theme.apply_liquidity(liquidity);
         ctx.theme.reduce_transparency = reduce_tr;
         ctx.theme.reduce_motion = reduce_mo;
         ctx.theme.control_height = 34.0;
@@ -294,7 +300,7 @@ impl GHelperApp {
             .padding(8.0)
             .adaptive()
             .show(ctx, |ui| {
-                let controls_w = 104.0;
+                let controls_w = 108.0;
                 let drag_rect = rect(
                     bar_rect.min.x + 8.0,
                     bar_rect.min.y,
@@ -390,40 +396,38 @@ impl GHelperApp {
                     status_pill(ui, mode.label(), mode_col);
                 });
 
-                // Right-aligned integrated window controls inside the unified top bar
+                // Right-aligned fused liquid window controls inside the unified top bar
                 let right_rect = rect(
                     bar_rect.max.x - controls_w - 8.0,
-                    bar_rect.min.y + 4.0,
+                    bar_rect.min.y + (bar_rect.height() - 32.0) * 0.5,
                     controls_w,
-                    bar_rect.height() - 8.0,
+                    32.0,
                 );
                 ui.row_in_rect("window_controls", right_rect, |ui| {
                     let mut dark = self.ctrl.config.lock().dark_theme;
                     let theme_icon = if dark { Icon::Moon } else { Icon::Sun };
-                    if ui
-                        .add(Button::icon_only(theme_icon).small())
-                        .on_hover_text(ui, "Toggle Dark / Light")
-                        .clicked()
+                    let items = [
+                        (theme_icon, "Toggle Dark / Light"),
+                        (Icon::Minus, "Minimize"),
+                        (Icon::Close, "Hide to System Tray"),
+                    ];
+                    if let Some(idx) =
+                        ButtonGroup::new(&items).compact().accent_last(ROG_RED).show(ui)
                     {
-                        dark = !dark;
-                        let mut c = self.ctrl.config.lock();
-                        c.dark_theme = dark;
-                        let _ = c.save();
-                    }
-                    if ui
-                        .add(Button::icon_only(Icon::Minus).small())
-                        .on_hover_text(ui, "Minimize")
-                        .clicked()
-                    {
-                        ui.ctx.minimize_window();
-                    }
-                    if ui
-                        .add(Button::icon_only(Icon::Close).small().tinted(ROG_RED))
-                        .on_hover_text(ui, "Hide to System Tray")
-                        .clicked()
-                    {
-                        ui.ctx.hide_window();
-                        self.ctrl.hide_window();
+                        match idx {
+                            0 => {
+                                dark = !dark;
+                                let mut c = self.ctrl.config.lock();
+                                c.dark_theme = dark;
+                                let _ = c.save();
+                            }
+                            1 => ui.ctx.minimize_window(),
+                            2 => {
+                                ui.ctx.hide_window();
+                                self.ctrl.hide_window();
+                            }
+                            _ => {}
+                        }
                     }
                 });
             });
@@ -2492,6 +2496,24 @@ impl GHelperApp {
                         dirty = true;
                     }
 
+                    let mut liq_pct = cfg.glass_liquidity * 100.0;
+                    if labeled_slider_f32(ui, "Liquidity", &mut liq_pct, 0.0..=100.0, "%", 0)
+                        .changed()
+                    {
+                        cfg.glass_liquidity = (liq_pct / 100.0).clamp(0.0, 1.0);
+                        dirty = true;
+                    }
+
+                    if ui
+                        .add(
+                            Toggle::new(&mut cfg.glass_liquid_cards)
+                                .label("Liquid Glass Cards"),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+
                     if ui
                         .add(
                             Toggle::new(&mut cfg.glass_reduce_transparency)
@@ -3037,6 +3059,26 @@ impl App for GHelperApp {
         self.process_signals(ctx);
         self.sync_theme(ctx);
 
+        let (liquidity, reduce_mo) = {
+            let c = self.ctrl.config.lock();
+            (c.glass_liquidity, c.glass_reduce_motion)
+        };
+        if !reduce_mo && liquidity > 0.01 {
+            if let Some(pos) = ctx.input.pointer {
+                let c = ctx.screen.center();
+                let half = ctx.screen.size() * 0.5;
+                let norm = vec2(
+                    ((pos.x - c.x) / half.x.max(1.0)).clamp(-1.0, 1.0),
+                    ((pos.y - c.y) / half.y.max(1.0)).clamp(-1.0, 1.0),
+                );
+                ctx.set_tilt(norm * (0.48 * liquidity));
+            } else {
+                ctx.set_tilt(Vec2::ZERO);
+            }
+        } else {
+            ctx.set_tilt(Vec2::ZERO);
+        }
+
         self.ctrl
             .matrix_tab_active
             .store(self.tab() == Tab::Matrix, Ordering::Relaxed);
@@ -3276,13 +3318,67 @@ mod tests {
         let px = h.pixels();
         assert_eq!(px.len(), 240 * 160 * 4);
         // Outer corner (0, 0) outside the 8pt-inset rounded shell must stay transparent
-        assert_eq!(px[3], 0, "corner pixel should remain alpha=0");
+        // (at most ~1/255 from the soft 34pt drop shadow of the test Panel).
+        assert!(
+            px[3] <= 2,
+            "corner pixel should remain transparent, got alpha={}",
+            px[3]
+        );
         // Center pixel inside the glass/card UI must have non-zero visible alpha
         let center_idx = (80 * 240 + 120) * 4;
         assert!(
             px[center_idx + 3] > 40,
             "center UI pixel should be visible, got alpha={}",
             px[center_idx + 3]
+        );
+    }
+
+    struct LiquidCardTestApp;
+    impl App for LiquidCardTestApp {
+        fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+            ctx.theme.dark = true;
+            ctx.theme.card_opacity = 0.52;
+            ctx.theme.liquid_cards = true;
+            ctx.theme.apply_liquidity(0.85);
+            ctx.set_tilt(vec2(0.3, -0.2));
+            ctx.clear_color = Color::TRANSPARENT;
+
+            let area = rect(30.0, 24.0, 180.0, 112.0);
+            region(ctx, "liquid_card_region", area, |ui| {
+                ui.card(|ui| {
+                    ui.strong("Liquid Glass Card");
+                    ui.caption("Refractive crystal surface");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn liquid_glass_cards_preserve_outer_transparency() {
+        let Ok(mut h) = Headless::new(240, 160, 1.0) else {
+            return;
+        };
+        let mut app = LiquidCardTestApp;
+        // Step twice so Ui::card has remembered content height on the second frame.
+        h.step(&mut app, 1.0 / 60.0, &[]);
+        h.step(&mut app, 1.0 / 60.0, &[]);
+        let px = h.pixels();
+        assert_eq!(px.len(), 240 * 160 * 4);
+        let corner_idx = (2 * 240 + 2) * 4;
+        assert_eq!(
+            px[corner_idx + 3],
+            0,
+            "outer corner (2, 2) must stay transparent"
+        );
+        let center_idx = (60 * 240 + 120) * 4;
+        assert!(
+            px[center_idx + 3] > 10,
+            "liquid card center must have visible alpha, got {}",
+            px[center_idx + 3]
+        );
+        assert!(
+            px[center_idx] > 0 || px[center_idx + 1] > 0 || px[center_idx + 2] > 0,
+            "liquid card center must render non-zero RGB"
         );
     }
 }

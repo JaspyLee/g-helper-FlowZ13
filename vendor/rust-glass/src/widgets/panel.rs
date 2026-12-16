@@ -1,7 +1,8 @@
 //! Glass panels and plain regions placed at a fixed rectangle.
 
+use crate::animation::Tuning;
 use crate::context::{Context, Id, Order, Sense};
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Vec2};
 use crate::material::{Corner, Glass, Material};
 use crate::ui::Ui;
 
@@ -64,6 +65,20 @@ impl Panel {
         let m = self.material.unwrap_or(ctx.theme.thick);
         let mut g = Glass::new(self.rect, self.corner, m);
         let a = ctx.prepare_glass(self.id, &mut g, self.adaptive);
+        if !ctx.theme.reduce_motion && ctx.theme.liquidity > 0.05 {
+            let hovered = ctx.input.pointer.is_some_and(|p| self.rect.expand(24.0).contains(p));
+            let hov = ctx.animate_bool(self.id.with("panel_glow"), hovered, Tuning::new(0.24, 1.0));
+            let glow_id = self.id.with("panel_glow_pos");
+            if hovered {
+                if let Some(p) = ctx.input.pointer {
+                    ctx.set(glow_id, p);
+                }
+            }
+            if hov > 0.005 {
+                let pos: Vec2 = ctx.try_get(glow_id).unwrap_or_else(|| self.rect.center());
+                g.glow = Some((pos, hov * (0.24 * ctx.theme.liquidity)));
+            }
+        }
         ctx.painter(layer, Rect::EVERYTHING).glass(&g);
         let mut ui = Ui::new(ctx, layer, self.id, self.rect.shrink(self.pad));
         ui.surface = a.surface();

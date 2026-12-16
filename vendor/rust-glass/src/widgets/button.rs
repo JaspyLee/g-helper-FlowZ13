@@ -257,18 +257,37 @@ pub fn tinted(mut m: Material, c: Color) -> Material {
 /// A row of icon buttons on one piece of glass.
 pub struct ButtonGroup<'a> {
     items: &'a [(Icon, &'a str)],
+    compact: bool,
+    accent_last: Option<Color>,
 }
 
 impl<'a> ButtonGroup<'a> {
     /// Icon and tooltip per button.
     pub fn new(items: &'a [(Icon, &'a str)]) -> Self {
-        Self { items }
+        Self { items, compact: false, accent_last: None }
+    }
+
+    /// Uses a compact height suitable for toolbars and window title bars.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// Tints the final icon in the group with `color` (e.g. a close action).
+    pub fn accent_last(mut self, color: Color) -> Self {
+        self.accent_last = Some(color);
+        self
     }
 
     /// Returns the clicked index.
     pub fn show(self, ui: &mut Ui) -> Option<usize> {
-        let h = ui.ctx.theme.control_height + 4.0;
+        let h = if self.compact {
+            (ui.ctx.theme.control_height - 4.0).max(28.0)
+        } else {
+            ui.ctx.theme.control_height + 4.0
+        };
         let cell = h + 4.0;
+        let icon_size = if self.compact { 15.0 } else { 18.0 };
         let n = self.items.len() as f32;
         let rect = ui.allocate(vec2(cell * n, h));
         let id = ui.next_id();
@@ -307,8 +326,15 @@ impl<'a> ButtonGroup<'a> {
         let mut p = ui.painter();
         p.glass(&glass);
         for (i, (g, r)) in gels.iter().enumerate() {
+            let icon_col = if i + 1 == self.items.len() {
+                self.accent_last
+                    .map(|c| c.lerp(Color::WHITE, 0.25 * g.hover + 0.35 * g.amount.max(0.0)))
+                    .unwrap_or(color)
+            } else {
+                color
+            };
             p.fill(r.shrink(4.0), Corner::Capsule, hl.fade(g.hover * 0.8));
-            p.icon(g.rect.center(), 18.0 * g.scale, self.items[i].0, color);
+            p.icon(g.rect.center(), icon_size * g.scale, self.items[i].0, icon_col);
         }
         clicked
     }

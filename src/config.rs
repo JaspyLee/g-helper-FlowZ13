@@ -527,6 +527,8 @@ pub struct AppConfig {
     pub glass_shell_opacity: f32,
     pub glass_card_opacity: f32,
     pub glass_tint: f32,
+    pub glass_liquidity: f32,
+    pub glass_liquid_cards: bool,
     pub glass_reduce_transparency: bool,
     pub glass_reduce_motion: bool,
 
@@ -566,6 +568,8 @@ impl Default for AppConfig {
             glass_shell_opacity: 0.18,
             glass_card_opacity: 0.52,
             glass_tint: 0.35,
+            glass_liquidity: 0.78,
+            glass_liquid_cards: true,
             glass_reduce_transparency: false,
             glass_reduce_motion: false,
             tv_wake: TvWakeConfig::default(),

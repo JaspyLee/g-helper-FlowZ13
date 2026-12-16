@@ -51,11 +51,15 @@ pub struct Theme {
     pub title_size: f32,
     /// Opacity of content cards, from 0 (clear) to 1 (solid).
     pub card_opacity: f32,
+    /// Strength of liquid glass refraction, dispersion, and spring wobble (0..=1).
+    pub liquidity: f32,
+    /// Renders content cards as curved liquid glass surfaces instead of flat fills.
+    pub liquid_cards: bool,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self {
+        let mut theme = Self {
             dark: false,
             accent: Color::BLUE,
             glass_tint: Theme::DEFAULT_GLASS_TINT,
@@ -75,13 +79,70 @@ impl Default for Theme {
             caption_size: 12.0,
             title_size: 24.0,
             card_opacity: 0.88,
-        }
+            liquidity: 0.78,
+            liquid_cards: true,
+        };
+        theme.apply_liquidity(0.78);
+        theme
     }
 }
 
 impl Theme {
     /// The default of [`Theme::glass_tint`], between clear and tinted.
     pub const DEFAULT_GLASS_TINT: f32 = 0.35;
+
+    /// Tunes material refraction, chromatic edge dispersion, specular rim, and
+    /// spring motion liquidity from `0.0` (calm) to `1.0` (vivid liquid glass).
+    pub fn apply_liquidity(&mut self, amount: f32) {
+        let a = amount.clamp(0.0, 1.0);
+        self.liquidity = a;
+
+        self.regular = Material::REGULAR;
+        self.regular.refraction += 6.0 * a;
+        self.regular.depth += 4.0 * a;
+        self.regular.pinch += 1.6 * a;
+        self.regular.dispersion = 0.05 + 0.17 * a;
+        self.regular.rim = (self.regular.rim + 0.14 * a).min(1.0);
+        self.regular.inner_glow = (self.regular.inner_glow + 0.12 * a).min(0.45);
+        self.regular.light_spill = (self.regular.light_spill + 0.14 * a).min(0.60);
+        self.regular.liquidity = (0.15 + 0.85 * a).min(1.0);
+
+        self.thick = Material::THICK;
+        self.thick.refraction += 5.5 * a;
+        self.thick.depth += 5.0 * a;
+        self.thick.pinch += 1.4 * a;
+        self.thick.dispersion = 0.04 + 0.14 * a;
+        self.thick.rim = (self.thick.rim + 0.16 * a).min(1.0);
+        self.thick.inner_glow = (self.thick.inner_glow + 0.10 * a).min(0.38);
+        self.thick.light_spill = (self.thick.light_spill + 0.12 * a).min(0.55);
+        self.thick.liquidity = (0.15 + 0.85 * a).min(1.0);
+
+        self.clear = Material::CLEAR;
+        self.clear.refraction += 6.0 * a;
+        self.clear.depth += 4.5 * a;
+        self.clear.dispersion = 0.08 + 0.18 * a;
+        self.clear.rim = (self.clear.rim + 0.16 * a).min(1.0);
+        self.clear.inner_glow = (self.clear.inner_glow + 0.14 * a).min(0.45);
+        self.clear.liquidity = (0.20 + 0.80 * a).min(1.0);
+
+        self.lens = Material::LENS;
+        self.lens.refraction += 6.5 * a;
+        self.lens.magnify += 0.06 * a;
+        self.lens.dispersion = 0.10 + 0.22 * a;
+        self.lens.corner_dispersion = 1.0;
+        self.lens.rim = (self.lens.rim + 0.16 * a).min(1.0);
+        self.lens.liquidity = (0.25 + 0.75 * a).min(1.0);
+
+        self.blob = Material::BLOB;
+        self.blob.refraction += 5.0 * a;
+        self.blob.dispersion = 0.10 + 0.20 * a;
+        self.blob.liquidity = (0.25 + 0.75 * a).min(1.0);
+
+        self.blob_labels = Material::BLOB_LABELS;
+        self.blob_labels.refraction += 4.5 * a;
+        self.blob_labels.dispersion = 0.10 + 0.20 * a;
+        self.blob_labels.liquidity = (0.25 + 0.75 * a).min(1.0);
+    }
 
     /// How far the tint setting is past the default, from 0 to 1.
     pub(crate) fn tint_above_default(&self) -> f32 {
