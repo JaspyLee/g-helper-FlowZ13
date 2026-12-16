@@ -497,6 +497,10 @@ pub struct AppConfig {
     pub dark_theme: bool,
     pub always_on_top: bool,
     pub start_minimized: bool,
+    pub glass_backdrop: usize,
+    pub glass_tint: f32,
+    pub glass_reduce_transparency: bool,
+    pub glass_reduce_motion: bool,
 
     // LG C1 TV Wake
     pub tv_wake: TvWakeConfig,
@@ -527,6 +531,10 @@ impl Default for AppConfig {
             dark_theme: true,
             always_on_top: false,
             start_minimized: false,
+            glass_backdrop: 0,
+            glass_tint: 0.35,
+            glass_reduce_transparency: false,
+            glass_reduce_motion: false,
             tv_wake: TvWakeConfig::default(),
             visible_controller_slots: 2,
         }
@@ -609,6 +617,12 @@ impl AppConfig {
             self.matrix.screen_gamma = 1.0;
         } else {
             self.matrix.screen_gamma = self.matrix.screen_gamma.clamp(0.5, 2.2);
+        }
+        self.glass_backdrop = self.glass_backdrop.min(3);
+        if !self.glass_tint.is_finite() {
+            self.glass_tint = 0.35;
+        } else {
+            self.glass_tint = self.glass_tint.clamp(0.0, 1.0);
         }
     }
 

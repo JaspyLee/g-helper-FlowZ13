@@ -112,7 +112,7 @@ impl WebSocketConn {
                 .map_err(|e| format!("Handshake with {host}:{port} failed: {e}"))?;
         }
 
-        let ws_raw = unsafe { WinHttpWebSocketCompleteUpgrade(req.0, 0) };
+        let ws_raw = unsafe { WinHttpWebSocketCompleteUpgrade(req.0, Some(0)) };
         if ws_raw.is_null() {
             return Err(format!("WebSocket upgrade rejected on {host}:{port}"));
         }

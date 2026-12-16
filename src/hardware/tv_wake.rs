@@ -625,7 +625,7 @@ pub fn is_dualsense_connected() -> bool {
                     Size: size_of::<HIDD_ATTRIBUTES>() as u32,
                     ..Default::default()
                 };
-                if unsafe { HidD_GetAttributes(h, &mut attrs) }.as_bool()
+                if unsafe { HidD_GetAttributes(h, &mut attrs) }
                     && attrs.VendorID == SONY_VID
                     && (attrs.ProductID == DUALSENSE_PID || attrs.ProductID == DUALSENSE_EDGE_PID)
                 {
@@ -723,9 +723,9 @@ pub fn spawn_tv_watchers(
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                Some(HWND_MESSAGE),
                 None,
-                hinst,
+                Some(hinst.into()),
                 None,
             ) else {
                 crate::log_info!("Failed to create power watcher message window");
@@ -750,7 +750,7 @@ pub fn spawn_tv_watchers(
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut core::ffi::c_void),
+                    Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
                     WM_QUIT,
                     WPARAM(0),
                     LPARAM(0),
@@ -758,7 +758,7 @@ pub fn spawn_tv_watchers(
             });
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, hwnd, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, Some(hwnd), 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }

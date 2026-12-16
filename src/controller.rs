@@ -22,13 +22,15 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::core::BOOL;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, PostMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_QUIT,
+    ShowWindow, SystemParametersInfoW, HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_QUIT,
 };
 
 pub const WINDOW_TITLE: &str = "G-Helper X3D";
@@ -37,6 +39,8 @@ pub const WINDOW_TITLE: &str = "G-Helper X3D";
 pub enum UiSignal {
     Toast(String),
     OpenControllersTab,
+    ShowWindow,
+    HideWindow,
     Quit,
 }
 
@@ -69,7 +73,7 @@ pub struct Controller {
     last_tv_wake: Mutex<Option<Instant>>,
     pub ui_tx: Sender<UiSignal>,
     pub ui_rx: Receiver<UiSignal>,
-    egui_ctx: Mutex<Option<egui::Context>>,
+    waker: Mutex<Option<rust_glass::Waker>>,
     hwnd: AtomicIsize,
     ui_thread_id: AtomicU32,
     user_opened: Arc<AtomicBool>,
@@ -142,7 +146,7 @@ impl Controller {
             last_tv_wake: Mutex::new(None),
             ui_tx,
             ui_rx,
-            egui_ctx: Mutex::new(None),
+            waker: Mutex::new(None),
             hwnd: AtomicIsize::new(0),
             ui_thread_id: AtomicU32::new(0),
             user_opened: Arc::new(AtomicBool::new(false)),
@@ -608,13 +612,37 @@ impl Controller {
         let _ = self.config.lock().save();
     }
 
-    pub fn attach_ui_context(self: &Arc<Self>, ctx: egui::Context, start_minimized: bool) {
+    pub fn set_hwnd(&self, hwnd: HWND) {
+        self.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
+    }
+
+    pub fn set_always_on_top(&self, topmost: bool) {
+        if let Some(hwnd) = self.resolve_hwnd() {
+            unsafe {
+                let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(insert_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn attach_waker(
+        self: &Arc<Self>,
+        waker: Option<rust_glass::Waker>,
+        start_minimized: bool,
+    ) {
         self.ui_thread_id
             .store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-        *self.egui_ctx.lock() = Some(ctx.clone());
+        *self.waker.lock() = waker;
 
         if start_minimized {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hide_window();
             let ctrl = Arc::clone(self);
             std::thread::Builder::new()
@@ -692,7 +720,7 @@ impl Controller {
             );
             let _ = SetWindowPos(
                 hwnd,
-                HWND::default(),
+                Some(HWND::default()),
                 x,
                 y,
                 0,
@@ -706,13 +734,9 @@ impl Controller {
         self.quitting.load(Ordering::SeqCst)
     }
 
-    pub fn was_user_opened(&self) -> bool {
-        self.user_opened.load(Ordering::SeqCst)
-    }
-
-    fn wake_ui(&self) {
-        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
-            ctx.request_repaint();
+    pub fn wake_ui(&self) {
+        if let Some(w) = self.waker.lock().as_ref() {
+            w.wake();
         }
     }
 
@@ -772,11 +796,8 @@ impl Controller {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
-        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
-        }
+        let _ = self.ui_tx.send(UiSignal::ShowWindow);
+        self.wake_ui();
     }
 
     pub fn hide_window(&self) {
@@ -785,6 +806,8 @@ impl Controller {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
+        let _ = self.ui_tx.send(UiSignal::HideWindow);
+        self.wake_ui();
     }
 
     pub fn toggle_window(&self) {
@@ -818,14 +841,11 @@ impl Controller {
         controllers::reenable_pending_ble_nodes();
         self.shutdown();
         let _ = self.ui_tx.send(UiSignal::Quit);
+        self.wake_ui();
 
-        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            ctx.request_repaint();
-        }
         if let Some(hwnd) = self.resolve_hwnd() {
             unsafe {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         let tid = self.ui_thread_id.load(Ordering::Relaxed);

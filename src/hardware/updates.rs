@@ -21,7 +21,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Locate_DevNodeW, CM_GETIDLIST_FILTER_PRESENT, CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL,
     CR_SUCCESS,
 };
-use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
+use windows::Win32::Devices::Properties::DEVPROPTYPE;
+use windows::Win32::Foundation::DEVPROPKEY;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -541,7 +542,7 @@ fn prop_list(bytes: Option<Vec<u8>>) -> Vec<String> {
 fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let sub_w = to_wide(subkey);
     let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
+    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }.is_err() {
         return None;
     }
     let val_w = to_wide(value_name);
@@ -572,7 +573,7 @@ fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
 fn enum_reg_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
     let sub_w = to_wide(subkey);
     let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
+    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }.is_err() {
         return Vec::new();
     }
     let mut names = Vec::new();
@@ -584,10 +585,10 @@ fn enum_reg_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
             RegEnumKeyExW(
                 hkey,
                 idx,
-                windows::core::PWSTR(name_buf.as_mut_ptr()),
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
                 &mut name_len,
                 None,
-                windows::core::PWSTR::null(),
+                Some(windows::core::PWSTR::null()),
                 None,
                 None,
             )

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{BSTR, HRESULT, PCWSTR, VARIANT};
+use windows::core::{BSTR, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize,
@@ -15,7 +15,7 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound,
     SafeArrayGetUBound, SafeArrayUnaccessData,
 };
-use windows::Win32::System::Variant::{VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_UI1, VT_UI4, VT_UI8};
+use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_UI1, VT_UI4, VT_UI8};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
@@ -338,20 +338,20 @@ fn get_variant_prop(obj: &IWbemClassObject, name: &str) -> Option<WmiValue> {
         return None;
     }
     unsafe {
-        let raw = &var.as_raw().Anonymous.Anonymous;
-        if raw.vt == VT_UI1.0 {
+        let raw = &var.Anonymous.Anonymous;
+        if raw.vt == VT_UI1 {
             Some(WmiValue::UInt(raw.Anonymous.bVal as u64))
-        } else if raw.vt == VT_I4.0 {
+        } else if raw.vt == VT_I4 {
             Some(WmiValue::Int(raw.Anonymous.lVal as i64))
-        } else if raw.vt == VT_UI4.0 {
+        } else if raw.vt == VT_UI4 {
             Some(WmiValue::UInt(raw.Anonymous.ulVal as u64))
-        } else if raw.vt == VT_UI8.0 {
+        } else if raw.vt == VT_UI8 {
             Some(WmiValue::UInt(raw.Anonymous.ullVal))
-        } else if raw.vt == VT_BOOL.0 {
-            Some(WmiValue::Bool(raw.Anonymous.boolVal != 0))
-        } else if raw.vt == VT_BSTR.0 {
-            BSTR::try_from(&var).ok().map(|b| WmiValue::Str(b.to_string()))
-        } else if raw.vt == (VT_ARRAY | VT_UI1).0 && !raw.Anonymous.parray.is_null() {
+        } else if raw.vt == VT_BOOL {
+            Some(WmiValue::Bool(raw.Anonymous.boolVal.as_bool()))
+        } else if raw.vt == VT_BSTR {
+            Some(WmiValue::Str(raw.Anonymous.bstrVal.to_string()))
+        } else if raw.vt == (VT_ARRAY | VT_UI1) && !raw.Anonymous.parray.is_null() {
             let sa = raw.Anonymous.parray.cast::<windows::Win32::System::Com::SAFEARRAY>();
             let lb = SafeArrayGetLBound(sa, 1).unwrap_or(0);
             let ub = SafeArrayGetUBound(sa, 1).unwrap_or(-1);
@@ -376,7 +376,14 @@ fn get_variant_prop(obj: &IWbemClassObject, name: &str) -> Option<WmiValue> {
 }
 
 fn variant_to_string(var: &VARIANT) -> Option<String> {
-    BSTR::try_from(var).ok().map(|b| b.to_string())
+    unsafe {
+        let raw = &var.Anonymous.Anonymous;
+        if raw.vt == VT_BSTR {
+            Some(raw.Anonymous.bstrVal.to_string())
+        } else {
+            None
+        }
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {

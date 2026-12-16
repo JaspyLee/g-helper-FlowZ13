@@ -1639,22 +1639,22 @@ fn capture_rect_scaled_rgba(
     let rects = compute_clipped_blt_rects(src_x, src_y, src_w, src_h, dst_w, dst_h, bounds)?;
 
     unsafe {
-        let screen_dc = GetDC(HWND::default());
+        let screen_dc = GetDC(Some(HWND::default()));
         if screen_dc.is_invalid() {
             return None;
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(Some(HWND::default()), screen_dc);
             return None;
         }
         let bmp = CreateCompatibleBitmap(screen_dc, dst_w, dst_h);
         if bmp.is_invalid() {
             let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(Some(HWND::default()), screen_dc);
             return None;
         }
-        let old = SelectObject(mem_dc, bmp);
+        let old = SelectObject(mem_dc, bmp.into());
 
         let _ = SetStretchBltMode(mem_dc, HALFTONE);
         let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
@@ -1664,7 +1664,7 @@ fn capture_rect_scaled_rgba(
             rects.dst_y,
             rects.dst_w,
             rects.dst_h,
-            screen_dc,
+            Some(screen_dc),
             rects.src_x,
             rects.src_y,
             rects.src_w,
@@ -1696,9 +1696,9 @@ fn capture_rect_scaled_rgba(
         );
 
         SelectObject(mem_dc, old);
-        let _ = DeleteObject(bmp);
+        let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
+        ReleaseDC(Some(HWND::default()), screen_dc);
 
         if lines == 0 {
             return None;

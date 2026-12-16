@@ -352,7 +352,7 @@ pub fn build_startup_task_xml(exe_path: &str, elevated: bool) -> String {
 fn has_reg_run_entry() -> bool {
     let sub_w = to_wide(RUN_REG_PATH);
     let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) }
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }
         .is_err()
     {
         return false;
@@ -375,7 +375,7 @@ fn set_reg_run_entry(exe_path: &str) -> Result<(), String> {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(sub_w.as_ptr()),
-            0,
+            Some(0),
             KEY_SET_VALUE,
             &mut hkey,
         )
@@ -390,7 +390,7 @@ fn set_reg_run_entry(exe_path: &str) -> Result<(), String> {
         RegSetValueExW(
             hkey,
             PCWSTR(val_w.as_ptr()),
-            0,
+            Some(0),
             REG_SZ,
             Some(&data_bytes),
         )
@@ -409,7 +409,7 @@ fn remove_reg_run_entry() {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(sub_w.as_ptr()),
-            0,
+            Some(0),
             KEY_SET_VALUE,
             &mut hkey,
         )

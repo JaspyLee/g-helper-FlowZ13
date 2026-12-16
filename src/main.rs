@@ -147,40 +147,30 @@ fn main() {
     let _tray_handles = tray::create_tray(ctrl.clone());
 
     let (rgba, w, h) = window_icon_rgba();
-    let icon_data = egui::IconData {
-        rgba,
-        width: w,
-        height: h,
-    };
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(WINDOW_TITLE)
-        .with_inner_size([500.0, 680.0])
-        .with_min_inner_size([450.0, 560.0])
-        .with_resizable(true)
-        .with_visible(!start_minimized)
-        .with_icon(icon_data);
-    if start_minimized {
-        viewport = viewport.with_position([-32000.0, -32000.0]);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
+    let options = rust_glass::Options {
+        title: WINDOW_TITLE.to_string(),
+        size: (1020.0, 700.0),
+        min_size: (760.0, 560.0),
+        vsync: true,
+        low_power: false,
+        visible: !start_minimized,
+        icon: Some(rust_glass::WindowIcon {
+            width: w,
+            height: h,
+            rgba,
+        }),
+        title_bar_follows_theme: true,
         ..Default::default()
     };
 
-    let app_ctrl = ctrl.clone();
-    let res = eframe::run_native(
-        "G-Helper X3D",
+    let res = rust_glass::run(
         options,
-        Box::new(move |cc| {
-            app_ctrl.attach_ui_context(cc.egui_ctx.clone(), start_minimized);
-            Ok(Box::new(GHelperApp::new(app_ctrl, start_minimized, is_relaunch)))
-        }),
+        GHelperApp::new(ctrl.clone(), start_minimized, is_relaunch),
     );
 
     ctrl.shutdown();
     if let Err(e) = res {
-        log_info!("eframe exited with error: {e}");
+        log_info!("rust-glass exited with error: {e}");
     }
 }
 

@@ -100,7 +100,7 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
         RegOpenKeyExW(
             root,
             PCWSTR(sub_w.as_ptr()),
-            0,
+            Some(0),
             KEY_READ,
             &mut hkey,
         )

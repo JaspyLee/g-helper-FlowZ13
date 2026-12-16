@@ -129,7 +129,7 @@ fn probe_hid_endpoint(path: &str) -> Option<HidEndpoint> {
         ..Default::default()
     };
     let ok = unsafe { HidD_GetAttributes(h, &mut attrs) };
-    if !ok.as_bool() {
+    if !ok {
         unsafe {
             let _ = CloseHandle(h);
         }
@@ -138,7 +138,7 @@ fn probe_hid_endpoint(path: &str) -> Option<HidEndpoint> {
 
     let mut preparsed = PHIDP_PREPARSED_DATA::default();
     let mut caps = HIDP_CAPS::default();
-    if unsafe { HidD_GetPreparsedData(h, &mut preparsed) }.as_bool() {
+    if unsafe { HidD_GetPreparsedData(h, &mut preparsed) } {
         let _ = unsafe { HidP_GetCaps(preparsed, &mut caps) };
         unsafe {
             let _ = HidD_FreePreparsedData(preparsed);
