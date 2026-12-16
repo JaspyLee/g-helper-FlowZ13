@@ -3241,3 +3241,53 @@ fn drag_u8(ui: &mut Ui, val: &mut u8, range: std::ops::RangeInclusive<u8>) -> bo
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_glass::headless::Headless;
+
+    struct TransparentTestApp;
+    impl App for TransparentTestApp {
+        fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+            ctx.theme.dark = true;
+            ctx.theme.card_opacity = 0.55;
+            ctx.clear_color = Color::TRANSPARENT;
+
+            let shell = ctx.screen.shrink(8.0);
+            ctx.background()
+                .fill(shell, 20.0, Color::rgba(0.08, 0.10, 0.16, 0.35));
+
+            region(ctx, "test_page", shell.shrink(12.0), |ui| {
+                ui.card(|ui| {
+                    ui.strong("Transparent UI Visible");
+                });
+            });
+            Panel::new("test_bar", rect(60.0, 48.0, 120.0, 40.0))
+                .corner(Corner::Capsule)
+                .show(ctx, |ui| {
+                    ui.label("Glass");
+                });
+        }
+    }
+
+    #[test]
+    fn transparent_window_preserves_alpha_in_present_output() {
+        let Ok(mut h) = Headless::new(240, 160, 1.0) else {
+            return;
+        };
+        let mut app = TransparentTestApp;
+        h.step(&mut app, 1.0 / 60.0, &[]);
+        let px = h.pixels();
+        assert_eq!(px.len(), 240 * 160 * 4);
+        // Outer corner (0, 0) outside the 8pt-inset rounded shell must stay transparent
+        assert_eq!(px[3], 0, "corner pixel should remain alpha=0");
+        // Center pixel inside the glass/card UI must have non-zero visible alpha
+        let center_idx = (80 * 240 + 120) * 4;
+        assert!(
+            px[center_idx + 3] > 40,
+            "center UI pixel should be visible, got alpha={}",
+            px[center_idx + 3]
+        );
+    }
+}
