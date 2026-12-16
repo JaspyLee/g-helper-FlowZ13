@@ -307,6 +307,9 @@ impl<A: App> Host<A> {
         if o.transparent {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_no_redirection_bitmap(true);
+            if !o.decorations {
+                attrs = attrs.with_undecorated_shadow(false);
+            }
         }
         let attrs = match &o.icon {
             Some(i) => match winit::window::Icon::from_rgba(i.rgba.clone(), i.width, i.height) {

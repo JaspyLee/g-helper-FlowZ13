@@ -24,7 +24,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_ENABLED,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DWMWCP_ROUND, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
 };
@@ -642,13 +643,40 @@ impl Controller {
     pub fn apply_dwm_backdrop(&self, mode: OsBackdropMode, dark: bool) {
         if let Some(hwnd) = self.resolve_hwnd() {
             unsafe {
-                let margins = MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
+                let margins = match mode {
+                    OsBackdropMode::Clear => MARGINS {
+                        cxLeftWidth: 0,
+                        cxRightWidth: 0,
+                        cyTopHeight: 0,
+                        cyBottomHeight: 0,
+                    },
+                    OsBackdropMode::Acrylic | OsBackdropMode::Mica => MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
+                    },
                 };
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+                let nc_policy = match mode {
+                    OsBackdropMode::Clear => DWMNCRP_DISABLED,
+                    OsBackdropMode::Acrylic | OsBackdropMode::Mica => DWMNCRP_ENABLED,
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    std::ptr::addr_of!(nc_policy).cast(),
+                    std::mem::size_of_val(&nc_policy) as u32,
+                );
+
+                let border_none = DWMWA_COLOR_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    std::ptr::addr_of!(border_none).cast(),
+                    std::mem::size_of_val(&border_none) as u32,
+                );
 
                 let dark_val: i32 = if dark { 1 } else { 0 };
                 let _ = DwmSetWindowAttribute(

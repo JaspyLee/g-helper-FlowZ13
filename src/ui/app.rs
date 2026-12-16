@@ -275,12 +275,14 @@ impl GHelperApp {
                 p.fill(shell, 0.0, veil);
             }
         });
-        let rim_col = if dark {
-            Color::white(0.18)
-        } else {
-            Color::white(0.55)
-        };
-        p.stroke(shell, shell_corner, 1.0, rim_col);
+        if shell_op > 0.01 || bg_op > 0.01 {
+            let rim_col = if dark {
+                Color::white(0.18)
+            } else {
+                Color::white(0.55)
+            };
+            p.stroke(shell, shell_corner, 1.0, rim_col);
+        }
     }
 
     fn draw_unified_top_bar(&self, ctx: &mut Context, bar_rect: Rect) {
@@ -292,7 +294,7 @@ impl GHelperApp {
             .padding(8.0)
             .adaptive()
             .show(ctx, |ui| {
-                let controls_w = 136.0;
+                let controls_w = 104.0;
                 let drag_rect = rect(
                     bar_rect.min.x + 8.0,
                     bar_rect.min.y,
@@ -414,13 +416,6 @@ impl GHelperApp {
                         .clicked()
                     {
                         ui.ctx.minimize_window();
-                    }
-                    if ui
-                        .add(Button::icon_only(Icon::Window).small())
-                        .on_hover_text(ui, "Maximize / Restore")
-                        .clicked()
-                    {
-                        ui.ctx.toggle_maximize();
                     }
                     if ui
                         .add(Button::icon_only(Icon::Close).small().tinted(ROG_RED))
