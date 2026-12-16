@@ -7,7 +7,6 @@ use crate::context::{Cursor, Sense};
 use crate::geometry::{Rect, Vec2, vec2};
 use crate::icon::Icon;
 use crate::material::{Corner, Glass};
-use crate::paint::Feather;
 use crate::text::{TextStyle, Weight};
 use crate::ui::Ui;
 
@@ -27,16 +26,16 @@ pub fn nav_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bo
     // In points, so the highlight stops where its motion no longer shows.
     let row = h + 2.0;
     let mut spring: Spring = ui.ctx.get(id);
-    if spring.step_within(*selected as f32 * row, ui.ctx.tuning(Tuning::new(0.34, 0.78)), ui.ctx.dt, POINTS) {
+    if spring.step_within(*selected as f32 * row, ui.ctx.tuning(Tuning::new(0.28, 0.90)), ui.ctx.dt, POINTS) {
         ui.ctx.request_repaint();
     }
     ui.ctx.set(id, spring);
     let (y, v) = (spring.value, spring.velocity / row);
     let accent = ui.ctx.theme.accent.lerp(Color::WHITE, 0.35 * ui.surface.darkness());
-    // The highlight stretches along its way like a sliding liquid droplet.
     let liq = if ui.ctx.theme.reduce_motion { 0.0 } else { ui.ctx.theme.liquidity };
-    let s = (v.abs() * (0.9 + 1.1 * liq)).min(12.0);
-    let hl = Rect::from_min_size(vec2(ui.cursor.x, top + y), vec2(w, h)).expand2(vec2(-s * 0.22, s * 0.38));
+    let motion = (v.abs() * 0.14).clamp(0.0, 1.0);
+    let s = (v.abs() * (0.35 + 0.35 * liq)).min(4.5);
+    let hl = Rect::from_min_size(vec2(ui.cursor.x, top + y), vec2(w, h)).expand2(vec2(-s * 0.12, s * 0.28));
 
     let mut rows = Vec::with_capacity(items.len());
     for (i, (icon, label)) in items.iter().enumerate() {
@@ -56,75 +55,46 @@ pub fn nav_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bo
         let weight = if i == *selected { Weight::Semibold } else { Weight::Medium };
         let st = TextStyle::new(ui.ctx.theme.body_size).weight(weight);
         let l = ui.layout_text(label, &st);
-        rows.push((i, r.id, r.rect, *icon, l, hov, on));
+        rows.push((r.id, r.rect, *icon, l, hov, on));
     }
 
     let (f, t) = (ui.surface.fill_color(), ui.surface.text_color());
-    let use_lens = !ui.ctx.theme.reduce_transparency && liq > 0.05;
-    if !use_lens {
+    if !ui.ctx.theme.reduce_transparency && liq > 0.05 {
+        let mut m = ui.ctx.theme.clear;
+        m.blur = 1.6 * (1.0 - 0.5 * motion);
+        m.refraction = 9.0 + 7.0 * motion * liq;
+        m.depth = 5.5 + 2.5 * motion;
+        m.outer_refraction = 2.5 + 2.0 * motion;
+        m.outer_depth = 1.2;
+        m.pinch = 1.2 * liq + 1.8 * motion * liq;
+        m.pinch_width = 12.0;
+        m.magnify = 1.0 + 0.015 * liq + 0.02 * motion * liq;
+        m.dispersion = 0.07 + 0.11 * motion * liq;
+        m.corner_dispersion = 0.5;
+        m.rim = 0.56 + 0.22 * motion;
+        m.rim_width = 0.9;
+        m.inner_glow = 0.12 + 0.08 * motion;
+        m.shadow = 0.08 + 0.05 * motion;
+        m.glass_tint_response = 0.25;
+        m.tint = Some(accent.alpha(if ui.surface.darkness() > 0.5 { 0.18 } else { 0.13 }));
+
+        let mut g = Glass::new(hl, Corner::Capsule, m);
+        ui.ctx.prepare_glass(id.with("pill"), &mut g, false);
+        g.brightness = 0.06 * motion;
+        ui.painter().glass(&g);
+    } else {
         let c = ui.surface.strong_fill_color();
         ui.painter().fill(hl, Corner::Capsule, c);
-        for &(_, rid, rect, icon, ref l, hov, on) in &rows {
+    }
+
+    for &(rid, rect, icon, ref l, hov, on) in &rows {
+        {
             let mut p = ui.painter();
             p.fill(rect, Corner::Capsule, f.fade(hov * 0.7));
             p.icon(vec2(rect.min.x + 22.0, rect.center().y), 18.0, icon, t.lerp(accent, on));
             p.text(vec2(rect.min.x + 42.0, rect.center().y - l.size.y * 0.5), l, t);
-            ui.focus_ring(rid, rect, Corner::Capsule);
         }
-    } else {
-        // Draw rows first so the convex magnifying droplet painted on top
-        // physically refracts, bends, and magnifies any label it glides over.
-        for &(_, _, rect, icon, ref l, hov, on) in &rows {
-            let mut p = ui.painter();
-            p.fill(rect, Corner::Capsule, f.fade(hov * 0.7));
-            p.icon(vec2(rect.min.x + 22.0, rect.center().y), 18.0, icon, t.lerp(accent, on * 0.5));
-            p.text(vec2(rect.min.x + 42.0, rect.center().y - l.size.y * 0.5), l, t);
-        }
-
-        let mut m = ui.ctx.theme.clear;
-        m.blur = 0.0;
-        m.refraction = 26.0 + 10.0 * liq;
-        m.depth = 12.0;
-        m.outer_refraction = 6.0;
-        m.outer_depth = 2.0;
-        m.pinch = 5.0 * liq;
-        m.pinch_width = 22.0;
-        m.magnify = 1.05 + 0.07 * liq;
-        m.dispersion = (0.22 + 0.20 * liq).min(0.45);
-        m.corner_dispersion = 1.0;
-        m.rim = 0.92;
-        m.inner_glow = 0.24;
-        m.shadow = 0.14;
-        m.glass_tint_response = 0.0;
-        m.tint = Some(accent.alpha(if ui.surface.darkness() > 0.5 { 0.16 } else { 0.12 }));
-
-        let mut g = Glass::new(hl, Corner::Capsule, m);
-        ui.ctx.prepare_glass(id.with("pill"), &mut g, false);
-        g.brightness = (v.abs() * 0.04).min(0.12);
-        let motion_lift = (v.abs() * 0.15).min(1.0);
-        let k = 1.0 + 0.06 * motion_lift;
-
-        {
-            let mut p = ui.painter();
-            p.glass(&g);
-            let inm = p.add_mask(hl, Corner::Capsule, false, Feather::default());
-            p.with_mask(inm, |p| {
-                for &(i, _, rect, icon, ref l, _, _) in &rows {
-                    if i == *selected {
-                        let c = rect.center();
-                        p.icon(vec2(rect.min.x + 22.0, c.y), 18.0 * k, icon, accent);
-                        let lr = Rect::from_min_size(
-                            vec2(rect.min.x + 42.0, c.y - l.size.y * 0.5),
-                            l.size,
-                        );
-                        p.text_centered(lr, l, t, k);
-                    }
-                }
-            });
-        }
-        for &(_, rid, rect, _, _, _, _) in &rows {
-            ui.focus_ring(rid, rect, Corner::Capsule);
-        }
+        ui.focus_ring(rid, rect, Corner::Capsule);
     }
     ui.spacing = old;
     let changed = before != *selected;
