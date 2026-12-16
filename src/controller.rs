@@ -5,7 +5,7 @@ use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::gpu::GpuControl;
 use crate::hardware::haptics;
 use crate::hardware::matrix::{
-    capture_desktop_thumbnail, capture_screen_rect_rgba, grid_to_leds, MatrixControl,
+    capture_desktop_thumbnail, grid_to_leds, FastDesktopCapturer, MatrixControl,
     MatrixPreviewFrame, MatrixRenderer, ScreenThumbnail,
 };
 use crate::hardware::mobo::{MoboControl, MoboFan};
@@ -20,7 +20,7 @@ use crate::hardware::webos;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -55,10 +55,13 @@ pub enum UiSignal {
 
 #[derive(Debug, Clone)]
 pub struct DesktopLensFrame {
-    pub frame_gen: u64,
     pub w: u32,
     pub h: u32,
-    pub rgba: Vec<u8>,
+    pub cap_x: i32,
+    pub cap_y: i32,
+    pub cap_w: i32,
+    pub cap_h: i32,
+    pub bgra: Vec<u8>,
 }
 
 pub struct Controller {
@@ -95,6 +98,7 @@ pub struct Controller {
     ui_thread_id: AtomicU32,
     pub desktop_lens_frame: Mutex<Option<DesktopLensFrame>>,
     desktop_lens_excluded: AtomicBool,
+    desktop_lens_wake: Arc<(StdMutex<bool>, Condvar)>,
     user_opened: Arc<AtomicBool>,
     quitting: AtomicBool,
     stop: Arc<AtomicBool>,
@@ -170,6 +174,7 @@ impl Controller {
             ui_thread_id: AtomicU32::new(0),
             desktop_lens_frame: Mutex::new(None),
             desktop_lens_excluded: AtomicBool::new(false),
+            desktop_lens_wake: Arc::new((StdMutex::new(false), Condvar::new())),
             user_opened: Arc::new(AtomicBool::new(false)),
             quitting: AtomicBool::new(false),
             stop,
@@ -319,14 +324,32 @@ impl Controller {
             })
             .ok();
 
-        // 4. Live Desktop-Behind-Window Lens Capture (WDA_EXCLUDEFROMCAPTURE)
+        // 4. Live Desktop-Behind-Window Lens Capture (WDA_EXCLUDEFROMCAPTURE + FastDesktopCapturer)
         let ctrl_lens = Arc::clone(self);
         let stop_lens = Arc::clone(&self.stop);
+        let wake_lens = Arc::clone(&self.desktop_lens_wake);
         std::thread::Builder::new()
             .name("desktop-lens".into())
             .spawn(move || {
+                let mut capturer = FastDesktopCapturer::new();
                 let mut prev_hash = 0u64;
-                let mut frame_gen = 1u64;
+                let mut prev_rect = (0i32, 0i32, 0i32, 0i32);
+                let mut last_move = Instant::now() - Duration::from_secs(10);
+                let mut settled_sent = true;
+
+                let wait_or_wake = |dur: Duration| {
+                    let (lock, cv) = &*wake_lens;
+                    if let Ok(mut guard) = lock.lock() {
+                        if !*guard {
+                            let (g, _) = cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                        }
+                        *guard = false;
+                    } else {
+                        std::thread::sleep(dur);
+                    }
+                };
+
                 while !stop_lens.load(Ordering::Relaxed) {
                     let enabled = {
                         let c = ctrl_lens.config.lock();
@@ -335,68 +358,84 @@ impl Controller {
                             && c.glass_backdrop_opacity < 0.98
                     };
                     if !enabled || !ctrl_lens.desktop_lens_excluded.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(200));
+                        wait_or_wake(Duration::from_millis(200));
                         continue;
                     }
                     let Some(hwnd) = ctrl_lens.resolve_hwnd() else {
-                        std::thread::sleep(Duration::from_millis(200));
+                        wait_or_wake(Duration::from_millis(200));
                         continue;
                     };
                     let visible = unsafe {
                         IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
                     };
                     if !visible {
-                        std::thread::sleep(Duration::from_millis(200));
+                        wait_or_wake(Duration::from_millis(200));
                         continue;
                     }
-                    let mut rc = RECT::default();
-                    let mut pt = POINT::default();
-                    let ok_rect = unsafe {
-                        GetClientRect(hwnd, &mut rc).is_ok()
-                            && ClientToScreen(hwnd, &mut pt).as_bool()
+                    let Some((cx, cy, cw, ch)) = ctrl_lens.client_screen_rect() else {
+                        wait_or_wake(Duration::from_millis(120));
+                        continue;
                     };
-                    if !ok_rect {
-                        std::thread::sleep(Duration::from_millis(120));
-                        continue;
+                    if (cx, cy, cw, ch) != prev_rect {
+                        prev_rect = (cx, cy, cw, ch);
+                        last_move = Instant::now();
+                        settled_sent = false;
                     }
-                    let cw = rc.right - rc.left;
-                    let ch = rc.bottom - rc.top;
-                    if cw <= 0 || ch <= 0 {
-                        std::thread::sleep(Duration::from_millis(120));
-                        continue;
-                    }
-                    let max_w = 960.0f32;
-                    let max_h = 600.0f32;
-                    let scale = (max_w / cw as f32).min(max_h / ch as f32).min(0.5);
-                    let dw = ((cw as f32 * scale).round() as i32).max(32);
-                    let dh = ((ch as f32 * scale).round() as i32).max(32);
 
-                    if let Some(rgba) = capture_screen_rect_rgba(pt.x, pt.y, cw, ch, dw, dh) {
-                        let mut hash = 0xcbf29ce484222325u64;
-                        for v in [pt.x as u64, pt.y as u64, cw as u64, ch as u64] {
-                            hash ^= v;
-                            hash = hash.wrapping_mul(0x100000001b3);
-                        }
-                        let step = (rgba.len() / 64).max(4);
-                        for chunk in rgba.chunks(step) {
-                            hash ^= chunk[0] as u64
-                                | ((chunk.get(1).copied().unwrap_or(0) as u64) << 8)
-                                | ((chunk.get(2).copied().unwrap_or(0) as u64) << 16);
-                            hash = hash.wrapping_mul(0x100000001b3);
-                        }
-                        if hash != prev_hash {
-                            prev_hash = hash;
-                            *ctrl_lens.desktop_lens_frame.lock() = Some(DesktopLensFrame {
-                                frame_gen,
-                                w: dw as u32,
-                                h: dh as u32,
-                                rgba,
-                            });
-                            frame_gen = frame_gen.wrapping_add(1).max(1);
-                            ctrl_lens.wake_ui();
+                    let moving = last_move.elapsed() < Duration::from_millis(180);
+                    let overscan = 96i32;
+                    let cap_x = cx - overscan;
+                    let cap_y = cy - overscan;
+                    let cap_w = cw + overscan * 2;
+                    let cap_h = ch + overscan * 2;
+
+                    let (max_w, max_h, max_scale) = if moving {
+                        (480.0f32, 300.0f32, 0.35f32)
+                    } else {
+                        (640.0f32, 400.0f32, 0.5f32)
+                    };
+                    let scale = (max_w / cap_w as f32)
+                        .min(max_h / cap_h as f32)
+                        .min(max_scale);
+                    let dw = ((cap_w as f32 * scale).round() as i32).max(32);
+                    let dh = ((cap_h as f32 * scale).round() as i32).max(32);
+
+                    if capturer.is_none() {
+                        capturer = FastDesktopCapturer::new();
+                    }
+                    if let Some(cap) = capturer.as_mut() {
+                        if let Some(bgra) = cap.capture_bgra(cap_x, cap_y, cap_w, cap_h, dw, dh) {
+                            let mut hash = 0xcbf29ce484222325u64;
+                            for v in [cap_x as u64, cap_y as u64, cap_w as u64, cap_h as u64] {
+                                hash ^= v;
+                                hash = hash.wrapping_mul(0x100000001b3);
+                            }
+                            let step = (bgra.len() / 64).max(4);
+                            for chunk in bgra.chunks(step) {
+                                hash ^= chunk[0] as u64
+                                    | ((chunk.get(1).copied().unwrap_or(0) as u64) << 8)
+                                    | ((chunk.get(2).copied().unwrap_or(0) as u64) << 16);
+                                hash = hash.wrapping_mul(0x100000001b3);
+                            }
+                            if hash != prev_hash || (!moving && !settled_sent) {
+                                prev_hash = hash;
+                                if !moving {
+                                    settled_sent = true;
+                                }
+                                *ctrl_lens.desktop_lens_frame.lock() = Some(DesktopLensFrame {
+                                    w: dw as u32,
+                                    h: dh as u32,
+                                    cap_x,
+                                    cap_y,
+                                    cap_w,
+                                    cap_h,
+                                    bgra: bgra.to_vec(),
+                                });
+                                ctrl_lens.wake_ui();
+                            }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(33));
+                    wait_or_wake(Duration::from_millis(if moving { 10 } else { 28 }));
                 }
             })
             .ok();
@@ -922,7 +961,36 @@ impl Controller {
         let ok = unsafe { SetWindowDisplayAffinity(hwnd, affinity) }.is_ok();
         let active = exclude && ok;
         self.desktop_lens_excluded.store(active, Ordering::Relaxed);
+        if active {
+            self.notify_desktop_lens();
+        }
         active
+    }
+
+    pub fn client_screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = self.resolve_hwnd()?;
+        let mut rc = RECT::default();
+        let mut pt = POINT::default();
+        let ok = unsafe {
+            GetClientRect(hwnd, &mut rc).is_ok() && ClientToScreen(hwnd, &mut pt).as_bool()
+        };
+        if !ok {
+            return None;
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if cw <= 0 || ch <= 0 {
+            return None;
+        }
+        Some((pt.x, pt.y, cw, ch))
+    }
+
+    pub fn notify_desktop_lens(&self) {
+        let (lock, cv) = &*self.desktop_lens_wake;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+            cv.notify_one();
+        }
     }
 
     pub fn wake_ui(&self) {

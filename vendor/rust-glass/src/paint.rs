@@ -138,6 +138,7 @@ pub(crate) struct DrawData {
     pub ppp: f32,
     pub quality: crate::gpu::Quality,
     pub refraction_backdrop: u32,
+    pub refraction_uv: [f32; 4],
 }
 
 #[derive(Default)]

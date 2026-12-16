@@ -416,11 +416,11 @@ impl<A: App> Host<A> {
         self.info.ui_ms = smooth(self.info.ui_ms, ui_ms);
 
         for u in self.ctx.uploads.drain(..) {
-            let id = live.renderer.add_image(u.w, u.h, &u.rgba);
+            let id = live.renderer.add_image_format(u.w, u.h, &u.rgba, u.bgra);
             debug_assert_eq!(id, u.id);
         }
         for u in self.ctx.image_updates.drain(..) {
-            live.renderer.update_image(u.id, u.w, u.h, &u.rgba);
+            live.renderer.update_image_format(u.id, u.w, u.h, &u.rgba, u.bgra);
         }
         for id in self.ctx.removed_images.drain(..) {
             live.renderer.remove_image(id);
@@ -599,6 +599,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             HostEvent::Access(ev) => ev,
             HostEvent::Wake => {
                 self.redraw = true;
+                if let Some(l) = &self.live {
+                    l.window.request_redraw();
+                }
                 return;
             }
         };
@@ -736,6 +739,11 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             WindowEvent::Ime(Ime::Disabled) => self.events.push(Event::Preedit(String::new(), None)),
             WindowEvent::Focused(f) => self.events.push(Event::Focus(f)),
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
+            WindowEvent::Moved(_) => {
+                if let Some(l) = &self.live {
+                    l.window.request_redraw();
+                }
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
             WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => {}
             _ => dirty = false,

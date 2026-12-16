@@ -109,6 +109,7 @@ struct Globals {
     /// The quality step: 0 full, 1 reduced, 2 low.
     quality: f32,
     pad: [f32; 3],
+    refraction_uv: [f32; 4],
 }
 
 /// How far the renderer may simplify glass to keep up with the display.
@@ -1177,27 +1178,39 @@ impl Renderer {
 
     /// Upload an RGBA8 image (not premultiplied).
     pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
-        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
-        let levels = 32 - w.max(h).max(1).leading_zeros();
+        self.add_image_format(w, h, rgba, false)
+    }
+
+    /// Upload an RGBA8 or raw BGRA8 image.
+    pub fn add_image_format(&mut self, w: u32, h: u32, data: &[u8], bgra: bool) -> ImageId {
+        assert_eq!(data.len(), (w * h * 4) as usize, "image data does not match its size");
+        let format = if bgra {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let levels = if bgra { 1 } else { 32 - w.max(h).max(1).leading_zeros() };
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
-        // Smaller versions, so scaled down images stay smooth.
-        let (mut lw, mut lh) = (w, h);
-        let mut level: Vec<u8> = Vec::new();
-        for m in 1..levels {
-            let src: &[u8] = if m == 1 { rgba } else { &level };
-            let (nw, nh, next) = halve(src, lw, lh);
-            self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
-            (lw, lh, level) = (nw, nh, next);
+        self.write_texture(&t, 0, 0, 0, w, h, 4, data);
+        if !bgra {
+            // Smaller versions, so scaled down images stay smooth.
+            let (mut lw, mut lh) = (w, h);
+            let mut level: Vec<u8> = Vec::new();
+            for m in 1..levels {
+                let src: &[u8] = if m == 1 { data } else { &level };
+                let (nw, nh, next) = halve(src, lw, lh);
+                self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
+                (lw, lh, level) = (nw, nh, next);
+            }
         }
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
@@ -1219,16 +1232,27 @@ impl Renderer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn update_image(&mut self, id: ImageId, w: u32, h: u32, rgba: &[u8]) {
+        self.update_image_format(id, w, h, rgba, false);
+    }
+
+    pub fn update_image_format(&mut self, id: ImageId, w: u32, h: u32, data: &[u8], bgra: bool) {
         if id.0 == 0 || w == 0 || h == 0 {
             return;
         }
-        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
+        assert_eq!(data.len(), (w * h * 4) as usize, "image data does not match its size");
+        let format = if bgra {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         if let Some((t, _)) = self.images.get(&id.0)
             && t.width() == w
             && t.height() == h
+            && t.format() == format
         {
-            self.write_texture(t, 0, 0, 0, w, h, 4, rgba);
+            self.write_texture(t, 0, 0, 0, w, h, 4, data);
             self.damage.valid = false;
             return;
         }
@@ -1238,11 +1262,11 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
+        self.write_texture(&t, 0, 0, 0, w, h, 4, data);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
             layout: &self.image_layout,
@@ -1798,6 +1822,7 @@ impl Renderer {
                 ppp: data.ppp,
                 quality: self.quality_step() as f32,
                 pad: [0.0; 3],
+                refraction_uv: data.refraction_uv,
             }),
         );
         let n_probes = probe_list.len();

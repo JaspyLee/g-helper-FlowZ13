@@ -81,10 +81,10 @@ impl Headless {
         run_ui(&mut self.ctx, app, &self.info, size, self.ppp, self.time, events);
         self.info.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
         for u in self.ctx.uploads.drain(..) {
-            self.renderer.add_image(u.w, u.h, &u.rgba);
+            self.renderer.add_image_format(u.w, u.h, &u.rgba, u.bgra);
         }
         for u in self.ctx.image_updates.drain(..) {
-            self.renderer.update_image(u.id, u.w, u.h, &u.rgba);
+            self.renderer.update_image_format(u.id, u.w, u.h, &u.rgba, u.bgra);
         }
         self.renderer.upload_atlas(&mut self.ctx.text);
         for id in self.ctx.removed_images.drain(..) {

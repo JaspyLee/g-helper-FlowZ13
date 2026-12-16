@@ -31,7 +31,7 @@ use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 const ROG_RED: Color = Color::hex(0xEB263C);
@@ -87,8 +87,10 @@ pub struct GHelperApp {
     custom_backdrop_path: String,
     custom_backdrop_err: String,
     desktop_lens_img: Option<ImageId>,
-    desktop_lens_gen: u64,
+    desktop_lens_cap_rect: Option<(i32, i32, i32, i32)>,
+    last_client_rect: Option<(i32, i32, i32, i32)>,
     last_capture_excluded: Option<bool>,
+    config_dirty_since: Option<Instant>,
     last_dwm_state: Option<(OsBackdropMode, bool)>,
     start_minimized: bool,
     relaunch_pending: bool,
@@ -118,8 +120,10 @@ impl GHelperApp {
             custom_backdrop_path: String::new(),
             custom_backdrop_err: String::new(),
             desktop_lens_img: None,
-            desktop_lens_gen: 0,
+            desktop_lens_cap_rect: None,
+            last_client_rect: None,
             last_capture_excluded: None,
+            config_dirty_since: None,
             last_dwm_state: None,
             start_minimized,
             relaunch_pending: is_relaunch,
@@ -219,27 +223,35 @@ impl GHelperApp {
             self.last_capture_excluded = Some(want_desktop_lens && ok);
         }
         if want_desktop_lens {
-            let next = {
-                let guard = self.ctrl.desktop_lens_frame.lock();
-                guard.as_ref().and_then(|f| {
-                    if f.frame_gen != self.desktop_lens_gen {
-                        Some((f.frame_gen, f.w, f.h, f.rgba.clone()))
-                    } else {
-                        None
-                    }
-                })
-            };
-            if let Some((frame_gen, w, h, rgba)) = next {
-                self.desktop_lens_gen = frame_gen;
+            if let Some(frame) = self.ctrl.desktop_lens_frame.lock().take() {
+                self.desktop_lens_cap_rect =
+                    Some((frame.cap_x, frame.cap_y, frame.cap_w, frame.cap_h));
                 if let Some(id) = self.desktop_lens_img {
-                    ctx.update_image(id, w, h, rgba);
+                    ctx.update_image_bgra(id, frame.w, frame.h, frame.bgra);
                 } else {
-                    self.desktop_lens_img = Some(ctx.add_image(w, h, rgba));
+                    self.desktop_lens_img =
+                        Some(ctx.add_image_bgra(frame.w, frame.h, frame.bgra));
+                }
+            }
+            if let Some((cur_x, cur_y, cur_w, cur_h)) = self.ctrl.client_screen_rect() {
+                if self.last_client_rect != Some((cur_x, cur_y, cur_w, cur_h)) {
+                    self.last_client_rect = Some((cur_x, cur_y, cur_w, cur_h));
+                    self.ctrl.notify_desktop_lens();
+                }
+                if let Some((cap_x, cap_y, cap_w, cap_h)) = self.desktop_lens_cap_rect {
+                    let u0 = ((cur_x - cap_x) as f32 / cap_w.max(1) as f32).clamp(0.0, 1.0);
+                    let v0 = ((cur_y - cap_y) as f32 / cap_h.max(1) as f32).clamp(0.0, 1.0);
+                    let du = (cur_w as f32 / cap_w.max(1) as f32).clamp(0.01, 1.0 - u0);
+                    let dv = (cur_h as f32 / cap_h.max(1) as f32).clamp(0.01, 1.0 - v0);
+                    ctx.set_refraction_uv([u0, v0, du, dv]);
+                } else {
+                    ctx.set_refraction_uv([0.0, 0.0, 1.0, 1.0]);
                 }
             }
             ctx.set_refraction_backdrop(self.desktop_lens_img);
         } else {
             ctx.set_refraction_backdrop(None);
+            ctx.set_refraction_uv([0.0, 0.0, 1.0, 1.0]);
         }
 
         if self.last_dwm_state != Some((os_backdrop, dark)) {
@@ -2115,7 +2127,16 @@ impl GHelperApp {
         if dirty {
             let mut lock = self.ctrl.config.lock();
             *lock = cfg;
-            let _ = lock.save();
+            self.config_dirty_since.get_or_insert_with(Instant::now);
+            if !ui.ctx.input.down {
+                let _ = lock.save();
+                self.config_dirty_since = None;
+            }
+        } else if let Some(since) = self.config_dirty_since {
+            if !ui.ctx.input.down || since.elapsed() >= Duration::from_millis(300) {
+                let _ = self.ctrl.config.lock().save();
+                self.config_dirty_since = None;
+            }
         }
     }
 
@@ -2986,7 +3007,16 @@ impl GHelperApp {
         if dirty {
             let mut lock = self.ctrl.config.lock();
             *lock = cfg;
-            let _ = lock.save();
+            self.config_dirty_since.get_or_insert_with(Instant::now);
+            if !ui.ctx.input.down {
+                let _ = lock.save();
+                self.config_dirty_since = None;
+            }
+        } else if let Some(since) = self.config_dirty_since {
+            if !ui.ctx.input.down || since.elapsed() >= Duration::from_millis(300) {
+                let _ = self.ctrl.config.lock().save();
+                self.config_dirty_since = None;
+            }
         }
     }
 
@@ -3059,6 +3089,9 @@ impl App for GHelperApp {
     }
 
     fn close_requested(&mut self, ctx: &mut Context) -> bool {
+        if self.config_dirty_since.take().is_some() {
+            let _ = self.ctrl.config.lock().save();
+        }
         if self.ctrl.is_quitting() {
             return true;
         }
@@ -3107,6 +3140,12 @@ impl App for GHelperApp {
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
         self.process_signals(ctx);
         self.sync_theme(ctx);
+        if let Some(since) = self.config_dirty_since {
+            if !ctx.input.down || since.elapsed() >= Duration::from_millis(300) {
+                let _ = self.ctrl.config.lock().save();
+                self.config_dirty_since = None;
+            }
+        }
 
         let (liquidity, reduce_mo) = {
             let c = self.ctrl.config.lock();
@@ -3438,26 +3477,30 @@ mod tests {
     impl App for RefractionBackdropTestApp {
         fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
             if self.bg.is_none() {
-                // High-contrast vertical cyan & crimson stripes to verify optical lensing
+                // High-contrast vertical cyan & crimson stripes in BGRA8 to verify
+                // zero-swap BGRA upload + sub-rect UV reprojection + optical lensing.
                 let w = 64u32;
                 let h = 64u32;
-                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                let mut bgra = Vec::with_capacity((w * h * 4) as usize);
                 for _y in 0..h {
                     for x in 0..w {
                         if (x / 8) % 2 == 0 {
-                            rgba.extend_from_slice(&[240, 35, 65, 255]);
+                            // Crimson in BGRA: (B=65, G=35, R=240, A=255)
+                            bgra.extend_from_slice(&[65, 35, 240, 255]);
                         } else {
-                            rgba.extend_from_slice(&[40, 210, 250, 255]);
+                            // Cyan in BGRA: (B=250, G=210, R=40, A=255)
+                            bgra.extend_from_slice(&[250, 210, 40, 255]);
                         }
                     }
                 }
-                self.bg = Some(ctx.add_image(w, h, rgba));
+                self.bg = Some(ctx.add_image_bgra(w, h, bgra));
             }
             ctx.theme.dark = true;
             ctx.theme.glass_tint = 0.16;
             ctx.theme.apply_liquidity(0.85);
             ctx.clear_color = Color::TRANSPARENT;
             ctx.set_refraction_backdrop(self.bg);
+            ctx.set_refraction_uv([0.1, 0.1, 0.8, 0.8]);
 
             Panel::new("lens_bar", rect(60.0, 40.0, 120.0, 80.0))
                 .corner(Corner::Capsule)

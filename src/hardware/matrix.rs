@@ -32,9 +32,10 @@ use windows::Win32::Foundation::{
     ERROR_SHARING_VIOLATION, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush,
+    GetDC, GetDIBits, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC,
+    HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -1624,15 +1625,147 @@ pub fn compute_clipped_blt_rects(
     })
 }
 
-pub fn capture_screen_rect_rgba(
-    src_x: i32,
-    src_y: i32,
-    src_w: i32,
-    src_h: i32,
-    dst_w: i32,
-    dst_h: i32,
-) -> Option<Vec<u8>> {
-    capture_rect_scaled_rgba(src_x, src_y, src_w, src_h, dst_w, dst_h)
+/// Persistent GDI DIBSection capturer for low-latency BGRA8 desktop lensing.
+/// Reuses `screen_dc`, `mem_dc`, and the top-down DIB buffer across frames with
+/// zero per-frame GDI allocations, `GetDIBits`, or CPU R↔B byte swaps.
+pub struct FastDesktopCapturer {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl FastDesktopCapturer {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let screen_dc = GetDC(Some(HWND::default()));
+            if screen_dc.is_invalid() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                ReleaseDC(Some(HWND::default()), screen_dc);
+                return None;
+            }
+            let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
+            Some(Self {
+                screen_dc,
+                mem_dc,
+                dib: HBITMAP::default(),
+                old_obj: HGDIOBJ::default(),
+                bits: std::ptr::null_mut(),
+                width: 0,
+                height: 0,
+            })
+        }
+    }
+
+    fn ensure_dib(&mut self, w: i32, h: i32) -> bool {
+        if self.width == w && self.height == h && !self.dib.is_invalid() && !self.bits.is_null() {
+            return true;
+        }
+        unsafe {
+            if !self.dib.is_invalid() {
+                SelectObject(self.mem_dc, self.old_obj);
+                let _ = DeleteObject(self.dib.into());
+                self.dib = HBITMAP::default();
+                self.old_obj = HGDIOBJ::default();
+                self.bits = std::ptr::null_mut();
+                self.width = 0;
+                self.height = 0;
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut raw_bits: *mut c_void = std::ptr::null_mut();
+            let Ok(dib) = CreateDIBSection(
+                Some(self.screen_dc),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut raw_bits,
+                None,
+                0,
+            ) else {
+                return false;
+            };
+            if dib.is_invalid() || raw_bits.is_null() {
+                if !dib.is_invalid() {
+                    let _ = DeleteObject(dib.into());
+                }
+                return false;
+            }
+            self.old_obj = SelectObject(self.mem_dc, dib.into());
+            self.dib = dib;
+            self.bits = raw_bits as *mut u8;
+            self.width = w;
+            self.height = h;
+            true
+        }
+    }
+
+    pub fn capture_bgra(
+        &mut self,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_w: i32,
+        dst_h: i32,
+    ) -> Option<&[u8]> {
+        if dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 {
+            return None;
+        }
+        let bounds = virtual_screen_bounds();
+        let rects = compute_clipped_blt_rects(src_x, src_y, src_w, src_h, dst_w, dst_h, bounds)?;
+        if !self.ensure_dib(dst_w, dst_h) {
+            return None;
+        }
+        unsafe {
+            let _ = StretchBlt(
+                self.mem_dc,
+                rects.dst_x,
+                rects.dst_y,
+                rects.dst_w,
+                rects.dst_h,
+                Some(self.screen_dc),
+                rects.src_x,
+                rects.src_y,
+                rects.src_w,
+                rects.src_h,
+                SRCCOPY,
+            );
+            let _ = GdiFlush();
+            let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+            Some(std::slice::from_raw_parts(self.bits, byte_len))
+        }
+    }
+}
+
+impl Drop for FastDesktopCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dib.is_invalid() {
+                SelectObject(self.mem_dc, self.old_obj);
+                let _ = DeleteObject(self.dib.into());
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.screen_dc.is_invalid() {
+                ReleaseDC(Some(HWND::default()), self.screen_dc);
+            }
+        }
+    }
 }
 
 fn capture_rect_scaled_rgba(

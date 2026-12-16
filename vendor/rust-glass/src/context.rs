@@ -259,6 +259,7 @@ pub(crate) struct ImageUpload {
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
+    pub bgra: bool,
 }
 
 /// The state of one window. Every widget reads and writes it.
@@ -300,6 +301,8 @@ pub struct Context {
     /// Optional external backdrop image used solely for glass refraction over
     /// transparent window regions.
     pub refraction_backdrop: Option<ImageId>,
+    /// Normalized `[u0, v0, du, dv]` sub-rect within `refraction_backdrop`.
+    pub refraction_uv: [f32; 4],
     /// Caret of the focused text field, where an input method shows its
     /// candidates. The field sets it every frame it has focus.
     pub ime_area: Option<Rect>,
@@ -390,6 +393,7 @@ impl Context {
             image_updates: Vec::new(),
             removed_images: Vec::new(),
             refraction_backdrop: None,
+            refraction_uv: [0.0, 0.0, 1.0, 1.0],
             ime_area: None,
             next_image: 1,
             states: HashMap::new(),
@@ -582,6 +586,7 @@ impl Context {
         d.ppp = self.pixels_per_point;
         d.quality = self.quality;
         d.refraction_backdrop = self.refraction_backdrop.map_or(0, |id| id.0);
+        d.refraction_uv = self.refraction_uv;
         if self.input.pending() || self.text.needs_rebuild() {
             self.repaint = true;
         }
@@ -692,7 +697,14 @@ impl Context {
     /// Replaces the pixel contents of an existing uploaded image in place.
     pub fn update_image(&mut self, id: ImageId, w: u32, h: u32, rgba: Vec<u8>) {
         if id.0 != 0 {
-            self.image_updates.push(ImageUpload { id, w, h, rgba });
+            self.image_updates.push(ImageUpload { id, w, h, rgba, bgra: false });
+            self.repaint = true;
+        }
+    }
+    /// Replaces an existing image with raw BGRA8 pixels (no CPU mipmaps or swap).
+    pub fn update_image_bgra(&mut self, id: ImageId, w: u32, h: u32, bgra: Vec<u8>) {
+        if id.0 != 0 {
+            self.image_updates.push(ImageUpload { id, w, h, rgba: bgra, bgra: true });
             self.repaint = true;
         }
     }
@@ -701,6 +713,13 @@ impl Context {
     pub fn set_refraction_backdrop(&mut self, id: Option<ImageId>) {
         if self.refraction_backdrop != id {
             self.refraction_backdrop = id;
+            self.repaint = true;
+        }
+    }
+    /// Sets the normalized `[u0, v0, du, dv]` sub-rect within [`Self::refraction_backdrop`].
+    pub fn set_refraction_uv(&mut self, uv: [f32; 4]) {
+        if self.refraction_uv != uv {
+            self.refraction_uv = uv;
             self.repaint = true;
         }
     }
@@ -1291,7 +1310,15 @@ impl Context {
     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> ImageId {
         let id = ImageId(self.next_image);
         self.next_image += 1;
-        self.uploads.push(ImageUpload { id, w: width, h: height, rgba });
+        self.uploads.push(ImageUpload { id, w: width, h: height, rgba, bgra: false });
+        id
+    }
+
+    /// Adds a raw BGRA8 image (ideal for zero-copy Windows GDI desktop capture).
+    pub fn add_image_bgra(&mut self, width: u32, height: u32, bgra: Vec<u8>) -> ImageId {
+        let id = ImageId(self.next_image);
+        self.next_image += 1;
+        self.uploads.push(ImageUpload { id, w: width, h: height, rgba: bgra, bgra: true });
         id
     }
 
