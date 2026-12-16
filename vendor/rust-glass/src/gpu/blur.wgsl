@@ -38,3 +38,22 @@ fn present(in: VOut) -> @location(0) vec4f {
     let rgb = clamp(s_px.rgb + (n / 255.0) * a, vec3f(0.0), vec3f(a));
     return vec4f(rgb, a);
 }
+
+@group(1) @binding(0) var bg_tex: texture_2d<f32>;
+
+struct CompGlobals {
+    size: vec2f,
+    tex_size: vec2f,
+};
+@group(2) @binding(0) var<uniform> comp_g: CompGlobals;
+
+// Composite premultiplied scene pixels over an external desktop/refraction backdrop
+// so transparent glass elements refract what sits behind the window.
+@fragment
+fn composite_backdrop(in: VOut) -> @location(0) vec4f {
+    let sc = textureLoad(src, vec2i(in.pos.xy), 0);
+    let bg_uv = clamp(in.pos.xy / max(comp_g.size, vec2f(1.0)), vec2f(0.0), vec2f(1.0));
+    let bg = textureSampleLevel(bg_tex, s, bg_uv, 0.0);
+    let rgb = sc.rgb + bg.rgb * (1.0 - clamp(sc.a, 0.0, 1.0));
+    return vec4f(rgb, 1.0);
+}

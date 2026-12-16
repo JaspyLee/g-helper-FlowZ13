@@ -522,14 +522,16 @@ impl<'a> Ui<'a> {
         if self.ctx.theme.liquid_cards && !self.ctx.theme.reduce_transparency && h > 1.0 {
             let a = self.ctx.theme.card_opacity.clamp(0.05, 1.0);
             let mut m = self.ctx.theme.thick;
-            m.blur = (m.blur * 0.65).clamp(4.0, 16.0);
+            m.blur = (m.blur * 0.85).clamp(0.8, 12.0);
+            m.refraction = (m.refraction * 1.05).min(40.0);
+            m.magnify = 1.0 + 0.025 * self.ctx.theme.liquidity;
             m.shadow = (m.shadow * 0.45).min(0.16);
             m.rim = (m.rim * 0.92).max(0.45);
             m.rim_width = 1.15;
             m.tint = if self.surface.darkness() > 0.5 {
-                Some(Color::rgba(0.09, 0.11, 0.16, (a * 0.58).clamp(0.08, 0.72)))
+                Some(Color::rgba(0.09, 0.11, 0.16, (a * 0.38).clamp(0.04, 0.68)))
             } else {
-                Some(Color::rgba(0.98, 0.99, 1.0, (a * 0.62).clamp(0.12, 0.78)))
+                Some(Color::rgba(0.98, 0.99, 1.0, (a * 0.44).clamp(0.06, 0.72)))
             };
             let mut g = Glass::new(r, Corner::Radius(20.0), m);
             self.ctx.prepare_glass(id.with("card_glass"), &mut g, false);

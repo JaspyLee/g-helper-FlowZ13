@@ -1624,6 +1624,17 @@ pub fn compute_clipped_blt_rects(
     })
 }
 
+pub fn capture_screen_rect_rgba(
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Option<Vec<u8>> {
+    capture_rect_scaled_rgba(src_x, src_y, src_w, src_h, dst_w, dst_h)
+}
+
 fn capture_rect_scaled_rgba(
     src_x: i32,
     src_y: i32,

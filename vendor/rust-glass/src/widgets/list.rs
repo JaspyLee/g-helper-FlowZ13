@@ -7,6 +7,7 @@ use crate::context::{Cursor, Sense};
 use crate::geometry::{Rect, Vec2, vec2};
 use crate::icon::Icon;
 use crate::material::{Corner, Glass};
+use crate::paint::Feather;
 use crate::text::{TextStyle, Weight};
 use crate::ui::Ui;
 
@@ -36,23 +37,8 @@ pub fn nav_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bo
     let liq = if ui.ctx.theme.reduce_motion { 0.0 } else { ui.ctx.theme.liquidity };
     let s = (v.abs() * (0.9 + 1.1 * liq)).min(12.0);
     let hl = Rect::from_min_size(vec2(ui.cursor.x, top + y), vec2(w, h)).expand2(vec2(-s * 0.22, s * 0.38));
-    if !ui.ctx.theme.reduce_transparency && liq > 0.05 {
-        let mut m = ui.ctx.theme.clear;
-        m.magnify = 1.0 + 0.05 * liq;
-        m.dispersion = (0.14 + 0.18 * liq).min(0.40);
-        m.corner_dispersion = 1.0;
-        m.rim = 0.85;
-        m.inner_glow = 0.24;
-        m.shadow = 0.14;
-        m.tint = Some(accent.alpha(if ui.surface.darkness() > 0.5 { 0.26 } else { 0.18 }));
-        let mut g = Glass::new(hl, Corner::Capsule, m);
-        ui.ctx.prepare_glass(id.with("pill"), &mut g, false);
-        g.brightness = (v.abs() * 0.04).min(0.12);
-        ui.painter().glass(&g);
-    } else {
-        let c = ui.surface.strong_fill_color();
-        ui.painter().fill(hl, Corner::Capsule, c);
-    }
+
+    let mut rows = Vec::with_capacity(items.len());
     for (i, (icon, label)) in items.iter().enumerate() {
         let r = ui.allocate_response(vec2(w, h), Sense::Press);
         ui.ctx.focusable(r.id);
@@ -70,12 +56,75 @@ pub fn nav_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bo
         let weight = if i == *selected { Weight::Semibold } else { Weight::Medium };
         let st = TextStyle::new(ui.ctx.theme.body_size).weight(weight);
         let l = ui.layout_text(label, &st);
-        let (f, t) = (ui.surface.fill_color(), ui.surface.text_color());
-        let mut p = ui.painter();
-        p.fill(r.rect, Corner::Capsule, f.fade(hov * 0.7));
-        p.icon(vec2(r.rect.min.x + 22.0, r.rect.center().y), 18.0, *icon, t.lerp(accent, on));
-        p.text(vec2(r.rect.min.x + 42.0, r.rect.center().y - l.size.y * 0.5), &l, t);
-        ui.focus_ring(r.id, r.rect, Corner::Capsule);
+        rows.push((i, r.id, r.rect, *icon, l, hov, on));
+    }
+
+    let (f, t) = (ui.surface.fill_color(), ui.surface.text_color());
+    let use_lens = !ui.ctx.theme.reduce_transparency && liq > 0.05;
+    if !use_lens {
+        let c = ui.surface.strong_fill_color();
+        ui.painter().fill(hl, Corner::Capsule, c);
+        for &(_, rid, rect, icon, ref l, hov, on) in &rows {
+            let mut p = ui.painter();
+            p.fill(rect, Corner::Capsule, f.fade(hov * 0.7));
+            p.icon(vec2(rect.min.x + 22.0, rect.center().y), 18.0, icon, t.lerp(accent, on));
+            p.text(vec2(rect.min.x + 42.0, rect.center().y - l.size.y * 0.5), l, t);
+            ui.focus_ring(rid, rect, Corner::Capsule);
+        }
+    } else {
+        // Draw rows first so the convex magnifying droplet painted on top
+        // physically refracts, bends, and magnifies any label it glides over.
+        for &(_, _, rect, icon, ref l, hov, on) in &rows {
+            let mut p = ui.painter();
+            p.fill(rect, Corner::Capsule, f.fade(hov * 0.7));
+            p.icon(vec2(rect.min.x + 22.0, rect.center().y), 18.0, icon, t.lerp(accent, on * 0.5));
+            p.text(vec2(rect.min.x + 42.0, rect.center().y - l.size.y * 0.5), l, t);
+        }
+
+        let mut m = ui.ctx.theme.clear;
+        m.blur = 0.0;
+        m.refraction = 26.0 + 10.0 * liq;
+        m.depth = 12.0;
+        m.outer_refraction = 6.0;
+        m.outer_depth = 2.0;
+        m.pinch = 5.0 * liq;
+        m.pinch_width = 22.0;
+        m.magnify = 1.05 + 0.07 * liq;
+        m.dispersion = (0.22 + 0.20 * liq).min(0.45);
+        m.corner_dispersion = 1.0;
+        m.rim = 0.92;
+        m.inner_glow = 0.24;
+        m.shadow = 0.14;
+        m.glass_tint_response = 0.0;
+        m.tint = Some(accent.alpha(if ui.surface.darkness() > 0.5 { 0.16 } else { 0.12 }));
+
+        let mut g = Glass::new(hl, Corner::Capsule, m);
+        ui.ctx.prepare_glass(id.with("pill"), &mut g, false);
+        g.brightness = (v.abs() * 0.04).min(0.12);
+        let motion_lift = (v.abs() * 0.15).min(1.0);
+        let k = 1.0 + 0.06 * motion_lift;
+
+        {
+            let mut p = ui.painter();
+            p.glass(&g);
+            let inm = p.add_mask(hl, Corner::Capsule, false, Feather::default());
+            p.with_mask(inm, |p| {
+                for &(i, _, rect, icon, ref l, _, _) in &rows {
+                    if i == *selected {
+                        let c = rect.center();
+                        p.icon(vec2(rect.min.x + 22.0, c.y), 18.0 * k, icon, accent);
+                        let lr = Rect::from_min_size(
+                            vec2(rect.min.x + 42.0, c.y - l.size.y * 0.5),
+                            l.size,
+                        );
+                        p.text_centered(lr, l, t, k);
+                    }
+                }
+            });
+        }
+        for &(_, rid, rect, _, _, _, _) in &rows {
+            ui.focus_ring(rid, rect, Corner::Capsule);
+        }
     }
     ui.spacing = old;
     let changed = before != *selected;

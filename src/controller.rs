@@ -5,8 +5,8 @@ use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::gpu::GpuControl;
 use crate::hardware::haptics;
 use crate::hardware::matrix::{
-    capture_desktop_thumbnail, grid_to_leds, MatrixControl, MatrixPreviewFrame, MatrixRenderer,
-    ScreenThumbnail,
+    capture_desktop_thumbnail, capture_screen_rect_rgba, grid_to_leds, MatrixControl,
+    MatrixPreviewFrame, MatrixRenderer, ScreenThumbnail,
 };
 use crate::hardware::mobo::{MoboControl, MoboFan};
 use crate::hardware::power;
@@ -22,22 +22,24 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_ENABLED,
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DWMWCP_ROUND, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
 };
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::core::BOOL;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, PostMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_QUIT,
+    BringWindowToTop, EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, PostThreadMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE, WM_QUIT,
 };
 
 pub const WINDOW_TITLE: &str = "G-Helper X3D";
@@ -49,6 +51,14 @@ pub enum UiSignal {
     ShowWindow,
     HideWindow,
     Quit,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopLensFrame {
+    pub frame_gen: u64,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub struct Controller {
@@ -83,6 +93,8 @@ pub struct Controller {
     waker: Mutex<Option<rust_glass::Waker>>,
     hwnd: AtomicIsize,
     ui_thread_id: AtomicU32,
+    pub desktop_lens_frame: Mutex<Option<DesktopLensFrame>>,
+    desktop_lens_excluded: AtomicBool,
     user_opened: Arc<AtomicBool>,
     quitting: AtomicBool,
     stop: Arc<AtomicBool>,
@@ -156,6 +168,8 @@ impl Controller {
             waker: Mutex::new(None),
             hwnd: AtomicIsize::new(0),
             ui_thread_id: AtomicU32::new(0),
+            desktop_lens_frame: Mutex::new(None),
+            desktop_lens_excluded: AtomicBool::new(false),
             user_opened: Arc::new(AtomicBool::new(false)),
             quitting: AtomicBool::new(false),
             stop,
@@ -301,6 +315,88 @@ impl Controller {
                 }
                 if was_active {
                     ctrl_mx.matrix.send_blackout();
+                }
+            })
+            .ok();
+
+        // 4. Live Desktop-Behind-Window Lens Capture (WDA_EXCLUDEFROMCAPTURE)
+        let ctrl_lens = Arc::clone(self);
+        let stop_lens = Arc::clone(&self.stop);
+        std::thread::Builder::new()
+            .name("desktop-lens".into())
+            .spawn(move || {
+                let mut prev_hash = 0u64;
+                let mut frame_gen = 1u64;
+                while !stop_lens.load(Ordering::Relaxed) {
+                    let enabled = {
+                        let c = ctrl_lens.config.lock();
+                        c.glass_desktop_lens
+                            && c.glass_os_backdrop == OsBackdropMode::Clear
+                            && c.glass_backdrop_opacity < 0.98
+                    };
+                    if !enabled || !ctrl_lens.desktop_lens_excluded.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    let Some(hwnd) = ctrl_lens.resolve_hwnd() else {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    };
+                    let visible = unsafe {
+                        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                    };
+                    if !visible {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    let mut rc = RECT::default();
+                    let mut pt = POINT::default();
+                    let ok_rect = unsafe {
+                        GetClientRect(hwnd, &mut rc).is_ok()
+                            && ClientToScreen(hwnd, &mut pt).as_bool()
+                    };
+                    if !ok_rect {
+                        std::thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    let cw = rc.right - rc.left;
+                    let ch = rc.bottom - rc.top;
+                    if cw <= 0 || ch <= 0 {
+                        std::thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    let max_w = 960.0f32;
+                    let max_h = 600.0f32;
+                    let scale = (max_w / cw as f32).min(max_h / ch as f32).min(0.5);
+                    let dw = ((cw as f32 * scale).round() as i32).max(32);
+                    let dh = ((ch as f32 * scale).round() as i32).max(32);
+
+                    if let Some(rgba) = capture_screen_rect_rgba(pt.x, pt.y, cw, ch, dw, dh) {
+                        let mut hash = 0xcbf29ce484222325u64;
+                        for v in [pt.x as u64, pt.y as u64, cw as u64, ch as u64] {
+                            hash ^= v;
+                            hash = hash.wrapping_mul(0x100000001b3);
+                        }
+                        let step = (rgba.len() / 64).max(4);
+                        for chunk in rgba.chunks(step) {
+                            hash ^= chunk[0] as u64
+                                | ((chunk.get(1).copied().unwrap_or(0) as u64) << 8)
+                                | ((chunk.get(2).copied().unwrap_or(0) as u64) << 16);
+                            hash = hash.wrapping_mul(0x100000001b3);
+                        }
+                        if hash != prev_hash {
+                            prev_hash = hash;
+                            *ctrl_lens.desktop_lens_frame.lock() = Some(DesktopLensFrame {
+                                frame_gen,
+                                w: dw as u32,
+                                h: dh as u32,
+                                rgba,
+                            });
+                            frame_gen = frame_gen.wrapping_add(1).max(1);
+                            ctrl_lens.wake_ui();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
                 }
             })
             .ok();
@@ -811,6 +907,22 @@ impl Controller {
 
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn set_capture_excluded(&self, exclude: bool) -> bool {
+        let Some(hwnd) = self.resolve_hwnd() else {
+            self.desktop_lens_excluded.store(false, Ordering::Relaxed);
+            return false;
+        };
+        let affinity = if exclude {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        let ok = unsafe { SetWindowDisplayAffinity(hwnd, affinity) }.is_ok();
+        let active = exclude && ok;
+        self.desktop_lens_excluded.store(active, Ordering::Relaxed);
+        active
     }
 
     pub fn wake_ui(&self) {

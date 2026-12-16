@@ -419,6 +419,9 @@ impl<A: App> Host<A> {
             let id = live.renderer.add_image(u.w, u.h, &u.rgba);
             debug_assert_eq!(id, u.id);
         }
+        for u in self.ctx.image_updates.drain(..) {
+            live.renderer.update_image(u.id, u.w, u.h, &u.rgba);
+        }
         for id in self.ctx.removed_images.drain(..) {
             live.renderer.remove_image(id);
         }

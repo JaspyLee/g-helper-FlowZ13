@@ -86,6 +86,9 @@ pub struct GHelperApp {
     custom_backdrop_img: Option<ImageId>,
     custom_backdrop_path: String,
     custom_backdrop_err: String,
+    desktop_lens_img: Option<ImageId>,
+    desktop_lens_gen: u64,
+    last_capture_excluded: Option<bool>,
     last_dwm_state: Option<(OsBackdropMode, bool)>,
     start_minimized: bool,
     relaunch_pending: bool,
@@ -114,6 +117,9 @@ impl GHelperApp {
             custom_backdrop_img: None,
             custom_backdrop_path: String::new(),
             custom_backdrop_err: String::new(),
+            desktop_lens_img: None,
+            desktop_lens_gen: 0,
+            last_capture_excluded: None,
             last_dwm_state: None,
             start_minimized,
             relaunch_pending: is_relaunch,
@@ -168,10 +174,12 @@ impl GHelperApp {
             tint,
             liquidity,
             liquid_cards,
+            desktop_lens,
             reduce_tr,
             reduce_mo,
             backdrop,
             backdrop_img_path,
+            bg_op,
             os_backdrop,
             card_opacity,
             topmost,
@@ -182,10 +190,12 @@ impl GHelperApp {
                 c.glass_tint,
                 c.glass_liquidity,
                 c.glass_liquid_cards,
+                c.glass_desktop_lens,
                 c.glass_reduce_transparency,
                 c.glass_reduce_motion,
                 c.glass_backdrop,
                 c.glass_backdrop_image.clone(),
+                c.glass_backdrop_opacity,
                 c.glass_os_backdrop,
                 c.glass_card_opacity,
                 c.always_on_top,
@@ -202,6 +212,35 @@ impl GHelperApp {
         ctx.theme.card_opacity = card_opacity;
         ctx.clear_color = Color::TRANSPARENT;
         self.sync_backdrop(ctx, backdrop, &backdrop_img_path);
+
+        let want_desktop_lens = desktop_lens && os_backdrop == OsBackdropMode::Clear && bg_op < 0.98;
+        if self.last_capture_excluded != Some(want_desktop_lens) {
+            let ok = self.ctrl.set_capture_excluded(want_desktop_lens);
+            self.last_capture_excluded = Some(want_desktop_lens && ok);
+        }
+        if want_desktop_lens {
+            let next = {
+                let guard = self.ctrl.desktop_lens_frame.lock();
+                guard.as_ref().and_then(|f| {
+                    if f.frame_gen != self.desktop_lens_gen {
+                        Some((f.frame_gen, f.w, f.h, f.rgba.clone()))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((frame_gen, w, h, rgba)) = next {
+                self.desktop_lens_gen = frame_gen;
+                if let Some(id) = self.desktop_lens_img {
+                    ctx.update_image(id, w, h, rgba);
+                } else {
+                    self.desktop_lens_img = Some(ctx.add_image(w, h, rgba));
+                }
+            }
+            ctx.set_refraction_backdrop(self.desktop_lens_img);
+        } else {
+            ctx.set_refraction_backdrop(None);
+        }
 
         if self.last_dwm_state != Some((os_backdrop, dark)) {
             self.last_dwm_state = Some((os_backdrop, dark));
@@ -2513,6 +2552,16 @@ impl GHelperApp {
                     {
                         dirty = true;
                     }
+                    if ui
+                        .add(
+                            Toggle::new(&mut cfg.glass_desktop_lens)
+                                .label("Live Desktop Lensing"),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    ui.caption("Refracts the real desktop behind transparent glass (excludes window from OS capture).");
 
                     if ui
                         .add(
@@ -3122,7 +3171,7 @@ impl App for GHelperApp {
             ScrollArea::new()
                 .id("main_scroll")
                 .insets(top_h + 22.0, 18.0)
-                .fade(56.0, 16.0)
+                .fade(8.0, 14.0)
                 .show(ui, |ui| {
                     ui.padded(vec2(10.0, 0.0), |ui| match self.tab() {
                         Tab::Control => self.draw_control_tab(ui),
@@ -3379,6 +3428,73 @@ mod tests {
         assert!(
             px[center_idx] > 0 || px[center_idx + 1] > 0 || px[center_idx + 2] > 0,
             "liquid card center must render non-zero RGB"
+        );
+    }
+
+    struct RefractionBackdropTestApp {
+        bg: Option<ImageId>,
+    }
+
+    impl App for RefractionBackdropTestApp {
+        fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+            if self.bg.is_none() {
+                // High-contrast vertical cyan & crimson stripes to verify optical lensing
+                let w = 64u32;
+                let h = 64u32;
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for _y in 0..h {
+                    for x in 0..w {
+                        if (x / 8) % 2 == 0 {
+                            rgba.extend_from_slice(&[240, 35, 65, 255]);
+                        } else {
+                            rgba.extend_from_slice(&[40, 210, 250, 255]);
+                        }
+                    }
+                }
+                self.bg = Some(ctx.add_image(w, h, rgba));
+            }
+            ctx.theme.dark = true;
+            ctx.theme.glass_tint = 0.16;
+            ctx.theme.apply_liquidity(0.85);
+            ctx.clear_color = Color::TRANSPARENT;
+            ctx.set_refraction_backdrop(self.bg);
+
+            Panel::new("lens_bar", rect(60.0, 40.0, 120.0, 80.0))
+                .corner(Corner::Capsule)
+                .show(ctx, |_ui| {});
+        }
+    }
+
+    #[test]
+    fn refraction_backdrop_lenses_through_glass_while_keeping_margin_transparent() {
+        let Ok(mut h) = Headless::new(240, 160, 1.0) else {
+            return;
+        };
+        let mut app = RefractionBackdropTestApp { bg: None };
+        h.step(&mut app, 1.0 / 60.0, &[]);
+        h.step(&mut app, 1.0 / 60.0, &[]);
+        let px = h.pixels();
+        assert_eq!(px.len(), 240 * 160 * 4);
+        // Margin outside the glass capsule must remain transparent.
+        let corner_idx = (2 * 240 + 2) * 4;
+        assert_eq!(
+            px[corner_idx + 3],
+            0,
+            "outer margin (2, 2) must stay alpha=0"
+        );
+        // Inside the glass capsule, the refracted cyan/crimson stripes must shine through
+        // with high color saturation/variation (not flat black/gray).
+        let mut max_spread = 0i32;
+        for x in 80..160 {
+            let idx = (80 * 240 + x) * 4;
+            assert!(px[idx + 3] > 200, "glass interior should be opaque over backdrop");
+            let r = px[idx] as i32;
+            let b = px[idx + 2] as i32;
+            max_spread = max_spread.max((r - b).abs());
+        }
+        assert!(
+            max_spread > 40,
+            "expected vivid refracted color spread across glass lens, got max_spread={max_spread}"
         );
     }
 }

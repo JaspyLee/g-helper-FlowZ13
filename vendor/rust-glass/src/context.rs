@@ -295,7 +295,11 @@ pub struct Context {
     /// Requests to the window host, handled after the frame.
     pub host_commands: Vec<HostCommand>,
     pub(crate) uploads: Vec<ImageUpload>,
+    pub(crate) image_updates: Vec<ImageUpload>,
     pub(crate) removed_images: Vec<ImageId>,
+    /// Optional external backdrop image used solely for glass refraction over
+    /// transparent window regions.
+    pub refraction_backdrop: Option<ImageId>,
     /// Caret of the focused text field, where an input method shows its
     /// candidates. The field sets it every frame it has focus.
     pub ime_area: Option<Rect>,
@@ -383,7 +387,9 @@ impl Context {
             cursor: Cursor::Default,
             host_commands: Vec::new(),
             uploads: Vec::new(),
+            image_updates: Vec::new(),
             removed_images: Vec::new(),
+            refraction_backdrop: None,
             ime_area: None,
             next_image: 1,
             states: HashMap::new(),
@@ -575,6 +581,7 @@ impl Context {
         d.time = self.time as f32;
         d.ppp = self.pixels_per_point;
         d.quality = self.quality;
+        d.refraction_backdrop = self.refraction_backdrop.map_or(0, |id| id.0);
         if self.input.pending() || self.text.needs_rebuild() {
             self.repaint = true;
         }
@@ -681,6 +688,21 @@ impl Context {
     /// Sets the tilt of the device in radians. It turns the highlights on glass.
     pub fn set_tilt(&mut self, tilt: Vec2) {
         self.tilt = tilt;
+    }
+    /// Replaces the pixel contents of an existing uploaded image in place.
+    pub fn update_image(&mut self, id: ImageId, w: u32, h: u32, rgba: Vec<u8>) {
+        if id.0 != 0 {
+            self.image_updates.push(ImageUpload { id, w, h, rgba });
+            self.repaint = true;
+        }
+    }
+    /// Sets an external image to composite behind scene pixels for glass
+    /// refraction (ideal for live desktop lensing in transparent windows).
+    pub fn set_refraction_backdrop(&mut self, id: Option<ImageId>) {
+        if self.refraction_backdrop != id {
+            self.refraction_backdrop = id;
+            self.repaint = true;
+        }
     }
     /// Adds to the movement that briefly turns the highlights while scrolling.
     pub fn add_scroll_energy(&mut self, v: f32) {

@@ -761,6 +761,7 @@ pub struct Renderer {
     glass_pipe: wgpu::RenderPipeline,
     half_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
+    composite_pipe: wgpu::RenderPipeline,
     present_pipe: wgpu::RenderPipeline,
     stats_pipe: wgpu::ComputePipeline,
     shape_layout: wgpu::BindGroupLayout,
@@ -777,6 +778,7 @@ pub struct Renderer {
     masks: Growable,
     shape_group: wgpu::BindGroup,
     glass_group: wgpu::BindGroup,
+    composite_globals_group: wgpu::BindGroup,
     atlas: wgpu::Texture,
     atlas_size: u32,
     sprites: wgpu::Texture,
@@ -975,6 +977,22 @@ impl Renderer {
         let blur_pl = pipe_layout(&[Some(&blur_layout)]);
         let blur_pipe =
             pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
+        let composite_globals_layout = layout("comp_globals", &[uniform(0, fr, false)]);
+        let composite_pl = pipe_layout(&[
+            Some(&blur_layout),
+            Some(&image_layout),
+            Some(&composite_globals_layout),
+        ]);
+        let composite_pipe = pipe(
+            "composite_backdrop",
+            &composite_pl,
+            &blur_mod,
+            ("vs", "composite_backdrop"),
+            TriangleList,
+            SCENE_FORMAT,
+            None,
+            &[],
+        );
         let present_pipe =
             pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[]);
         let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1033,6 +1051,11 @@ impl Renderer {
         let shape_group = Self::group4(&device, &shape_layout, &globals, &masks, &sampler, &[&shapes]);
         let glass_group =
             Self::group4(&device, &glass_layout, &globals, &masks, &sampler, &[&glasses, &gshapes]);
+        let composite_globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("comp_globals"),
+            layout: &composite_globals_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        });
 
         let readbacks = (0..3)
             .map(|_| Readback {
@@ -1062,6 +1085,7 @@ impl Renderer {
             glass_pipe,
             half_pipe,
             blur_pipe,
+            composite_pipe,
             present_pipe,
             stats_pipe,
             shape_layout,
@@ -1078,6 +1102,7 @@ impl Renderer {
             masks,
             shape_group,
             glass_group,
+            composite_globals_group,
             atlas,
             atlas_size: ATLAS_SIZE,
             sprites,
@@ -1192,6 +1217,42 @@ impl Renderer {
         if id.0 != 0 {
             self.images.remove(&id.0);
         }
+    }
+
+    pub fn update_image(&mut self, id: ImageId, w: u32, h: u32, rgba: &[u8]) {
+        if id.0 == 0 || w == 0 || h == 0 {
+            return;
+        }
+        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
+        if let Some((t, _)) = self.images.get(&id.0)
+            && t.width() == w
+            && t.height() == h
+        {
+            self.write_texture(t, 0, 0, 0, w, h, 4, rgba);
+            self.damage.valid = false;
+            return;
+        }
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("refraction_backdrop"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image"),
+            layout: &self.image_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&t.create_view(&Default::default())),
+            }],
+        });
+        self.images.insert(id.0, (t, group));
+        self.damage.valid = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1779,6 +1840,11 @@ impl Renderer {
             (x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1))
         };
 
+        let refr_bg = (data.refraction_backdrop != 0)
+            .then(|| self.images.get(&data.refraction_backdrop))
+            .flatten()
+            .map(|(_, g)| g);
+
         for (pi, p) in passes.iter().enumerate() {
             let level = t.levels.get(pi).and_then(Option::as_ref);
             copied.clear();
@@ -1790,28 +1856,56 @@ impl Renderer {
                     let y0 = align(c.y0).min(t.tex.1);
                     let x1 = (c.x1.max(0.0).ceil() as u32).next_multiple_of(PAD).min(t.tex.0);
                     let y1 = (c.y1.max(0.0).ceil() as u32).next_multiple_of(PAD).min(t.tex.1);
-                    if x1 > x0 && y1 > y0 && cap.first > 0 {
-                        // Filtered from the scene in the first blur step.
-                        fs.captured_px += ((x1 - x0) as u64 * (y1 - y0) as u64) >> (2 * cap.first);
-                        copied.push((x0, y0, x1, y1, cap.first));
-                    } else if x1 > x0 && y1 > y0 {
-                        fs.captured_px += (x1 - x0) as u64 * (y1 - y0) as u64;
-                        let origin = wgpu::Origin3d { x: x0, y: y0, z: 0 };
-                        let info = |texture| wgpu::TexelCopyTextureInfo {
-                            texture,
-                            mip_level: 0,
-                            origin,
-                            aspect: wgpu::TextureAspect::All,
-                        };
-                        enc.copy_texture_to_texture(
-                            info(&t.scene),
-                            info(&lv.backdrop),
-                            wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
-                        );
-                        copied.push((x0, y0, x1, y1, 0));
+                    if x1 > x0 && y1 > y0 {
+                        if refr_bg.is_some() {
+                            fs.captured_px += (x1 - x0) as u64 * (y1 - y0) as u64;
+                            copied.push((x0, y0, x1, y1, 0));
+                        } else if cap.first > 0 {
+                            // Filtered from the scene in the first blur step.
+                            fs.captured_px += ((x1 - x0) as u64 * (y1 - y0) as u64) >> (2 * cap.first);
+                            copied.push((x0, y0, x1, y1, cap.first));
+                        } else {
+                            fs.captured_px += (x1 - x0) as u64 * (y1 - y0) as u64;
+                            let origin = wgpu::Origin3d { x: x0, y: y0, z: 0 };
+                            let info = |texture| wgpu::TexelCopyTextureInfo {
+                                texture,
+                                mip_level: 0,
+                                origin,
+                                aspect: wgpu::TextureAspect::All,
+                            };
+                            enc.copy_texture_to_texture(
+                                info(&t.scene),
+                                info(&lv.backdrop),
+                                wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
+                            );
+                            copied.push((x0, y0, x1, y1, 0));
+                        }
                     }
                 }
                 if !copied.is_empty() {
+                    if let Some(bg_group) = refr_bg {
+                        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("composite_backdrop"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &lv.mip_views[0],
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        rp.set_pipeline(&self.composite_pipe);
+                        rp.set_bind_group(0, &t.present_group, &[]);
+                        rp.set_bind_group(1, bg_group, &[]);
+                        rp.set_bind_group(2, &self.composite_globals_group, &[]);
+                        for &(x0, y0, x1, y1, _) in copied.iter() {
+                            rp.set_scissor_rect(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1));
+                            rp.draw(0..3, 0..1);
+                        }
+                    }
                     for lod in 1..=lods[pi] {
                         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("blur"),

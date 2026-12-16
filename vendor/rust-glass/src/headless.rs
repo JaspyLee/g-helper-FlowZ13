@@ -83,6 +83,9 @@ impl Headless {
         for u in self.ctx.uploads.drain(..) {
             self.renderer.add_image(u.w, u.h, &u.rgba);
         }
+        for u in self.ctx.image_updates.drain(..) {
+            self.renderer.update_image(u.id, u.w, u.h, &u.rgba);
+        }
         self.renderer.upload_atlas(&mut self.ctx.text);
         for id in self.ctx.removed_images.drain(..) {
             self.renderer.remove_image(id);

@@ -96,51 +96,75 @@ impl Theme {
     pub fn apply_liquidity(&mut self, amount: f32) {
         let a = amount.clamp(0.0, 1.0);
         self.liquidity = a;
+        let frost = self.glass_tint.clamp(0.0, 1.0);
+        let clarity = a * (1.0 - frost * 0.78);
 
         self.regular = Material::REGULAR;
-        self.regular.refraction += 6.0 * a;
-        self.regular.depth += 4.0 * a;
-        self.regular.pinch += 1.6 * a;
-        self.regular.dispersion = 0.05 + 0.17 * a;
+        self.regular.refraction = 17.0 + 15.0 * a;
+        self.regular.depth = 13.0 + 9.0 * a;
+        self.regular.outer_refraction = 5.0 + 6.0 * a;
+        self.regular.outer_depth = 2.0 + 1.5 * a;
+        self.regular.pinch = 3.5 * a;
+        self.regular.pinch_width = 24.0;
+        self.regular.magnify = 1.0 + 0.04 * a;
+        self.regular.dispersion = 0.08 + 0.24 * a;
+        self.regular.corner_dispersion = 0.35 * a;
+        self.regular.blur = (6.0 * (1.0 - 0.78 * clarity) + 8.0 * frost * frost).max(0.0);
         self.regular.rim = (self.regular.rim + 0.14 * a).min(1.0);
         self.regular.inner_glow = (self.regular.inner_glow + 0.12 * a).min(0.45);
         self.regular.light_spill = (self.regular.light_spill + 0.14 * a).min(0.60);
         self.regular.liquidity = (0.15 + 0.85 * a).min(1.0);
 
         self.thick = Material::THICK;
-        self.thick.refraction += 5.5 * a;
-        self.thick.depth += 5.0 * a;
-        self.thick.pinch += 1.4 * a;
-        self.thick.dispersion = 0.04 + 0.14 * a;
+        self.thick.refraction = 20.0 + 16.0 * a;
+        self.thick.depth = 16.0 + 10.0 * a;
+        self.thick.outer_refraction = 6.0 + 6.0 * a;
+        self.thick.outer_depth = 2.5 + 1.5 * a;
+        self.thick.pinch = 4.5 * a;
+        self.thick.pinch_width = 28.0;
+        self.thick.magnify = 1.0 + 0.035 * a;
+        self.thick.dispersion = 0.06 + 0.22 * a;
+        self.thick.corner_dispersion = 0.30 * a;
+        self.thick.blur = (12.0 * (1.0 - 0.84 * clarity) + 10.0 * frost * frost).max(0.0);
         self.thick.rim = (self.thick.rim + 0.16 * a).min(1.0);
         self.thick.inner_glow = (self.thick.inner_glow + 0.10 * a).min(0.38);
         self.thick.light_spill = (self.thick.light_spill + 0.12 * a).min(0.55);
         self.thick.liquidity = (0.15 + 0.85 * a).min(1.0);
 
         self.clear = Material::CLEAR;
-        self.clear.refraction += 6.0 * a;
-        self.clear.depth += 4.5 * a;
-        self.clear.dispersion = 0.08 + 0.18 * a;
+        self.clear.refraction = 22.0 + 16.0 * a;
+        self.clear.depth = 14.0 + 8.0 * a;
+        self.clear.magnify = 1.0 + 0.06 * a;
+        self.clear.dispersion = 0.12 + 0.28 * a;
+        self.clear.corner_dispersion = 0.55 * a;
+        self.clear.blur = (3.0 * (1.0 - 0.88 * clarity)).max(0.0);
         self.clear.rim = (self.clear.rim + 0.16 * a).min(1.0);
         self.clear.inner_glow = (self.clear.inner_glow + 0.14 * a).min(0.45);
         self.clear.liquidity = (0.20 + 0.80 * a).min(1.0);
 
         self.lens = Material::LENS;
-        self.lens.refraction += 6.5 * a;
-        self.lens.magnify += 0.06 * a;
-        self.lens.dispersion = 0.10 + 0.22 * a;
+        self.lens.blur = 0.0;
+        self.lens.refraction += 14.0 * a;
+        self.lens.magnify += 0.08 * a;
+        self.lens.dispersion = 0.18 + 0.34 * a;
         self.lens.corner_dispersion = 1.0;
         self.lens.rim = (self.lens.rim + 0.16 * a).min(1.0);
         self.lens.liquidity = (0.25 + 0.75 * a).min(1.0);
 
         self.blob = Material::BLOB;
-        self.blob.refraction += 5.0 * a;
-        self.blob.dispersion = 0.10 + 0.20 * a;
+        self.blob.blur = 0.0;
+        self.blob.refraction += 14.0 * a;
+        self.blob.magnify += 0.08 * a;
+        self.blob.dispersion = 0.18 + 0.34 * a;
+        self.blob.corner_dispersion = 1.0;
         self.blob.liquidity = (0.25 + 0.75 * a).min(1.0);
 
         self.blob_labels = Material::BLOB_LABELS;
-        self.blob_labels.refraction += 4.5 * a;
-        self.blob_labels.dispersion = 0.10 + 0.20 * a;
+        self.blob_labels.blur = 0.0;
+        self.blob_labels.refraction += 12.0 * a;
+        self.blob_labels.magnify += 0.06 * a;
+        self.blob_labels.dispersion = 0.16 + 0.28 * a;
+        self.blob_labels.corner_dispersion = 1.0;
         self.blob_labels.liquidity = (0.25 + 0.75 * a).min(1.0);
     }
 
