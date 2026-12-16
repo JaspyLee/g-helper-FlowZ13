@@ -2664,7 +2664,6 @@ dependencies = [
 [[package]]
 name = "rust-glass"
 version = "0.4.0"
-source = "git+https://github.com/MasterKPG/rust-glass#92ca11a5902f4804cac4dda4d287b0f44c18914d"
 dependencies = [
  "accesskit",
  "accesskit_winit",

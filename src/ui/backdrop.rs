@@ -216,3 +216,58 @@ mod tests {
         assert_eq!(buf.len(), 32 * 24 * 4);
     }
 }
+
+pub fn load_custom_backdrop_image(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("No image path specified".into());
+    }
+    let img = image::open(trimmed).map_err(|e| format!("Failed to load image: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    let resized = if w > 1280 || h > 720 {
+        img.resize(1280, 720, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    Ok((rw, rh, rgba.into_raw()))
+}
+
+pub fn pick_backdrop_image_dialog() -> Option<String> {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut file_buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "Images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Select Glassy Backdrop Image\0".encode_utf16().collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(std::ptr::null_mut::<c_void>()),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..end]);
+    if path.trim().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}

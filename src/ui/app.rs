@@ -1,5 +1,6 @@
 use crate::config::{
-    AuraMode, AuraSpeed, MatrixMode, MatrixTelemetrySource, PerformanceMode, TvWakeMethod,
+    AuraMode, AuraSpeed, MatrixMode, MatrixTelemetrySource, OsBackdropMode, PerformanceMode,
+    TvWakeMethod,
 };
 use crate::controller::{Controller, UiSignal};
 use crate::hardware::controllers::{
@@ -17,11 +18,14 @@ use crate::hardware::smu::PawnStatus;
 use crate::hardware::tv_wake::{self, TvWakeTrigger};
 use crate::hardware::updates::{self, HardwareUpdateItem, UpdateStatus};
 use crate::logger;
-use crate::ui::backdrop::BACKDROPS;
+use crate::ui::backdrop::{
+    load_custom_backdrop_image, pick_backdrop_image_dialog, BACKDROPS,
+};
 use crate::ui::fan_chart::fan_curve_editor;
 use rust_glass::context::{Cursor, HostCommand};
 use rust_glass::prelude::*;
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use rust_glass::winit::window::ResizeDirection;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::path::PathBuf;
@@ -79,6 +83,10 @@ pub struct GHelperApp {
     screen_dragging_radius: bool,
     backdrop_img: Option<ImageId>,
     backdrop_idx: usize,
+    custom_backdrop_img: Option<ImageId>,
+    custom_backdrop_path: String,
+    custom_backdrop_err: String,
+    last_dwm_state: Option<(OsBackdropMode, bool)>,
     start_minimized: bool,
     relaunch_pending: bool,
     last_topmost: Option<bool>,
@@ -103,6 +111,10 @@ impl GHelperApp {
             screen_dragging_radius: false,
             backdrop_img: None,
             backdrop_idx: usize::MAX,
+            custom_backdrop_img: None,
+            custom_backdrop_path: String::new(),
+            custom_backdrop_err: String::new(),
+            last_dwm_state: None,
             start_minimized,
             relaunch_pending: is_relaunch,
             last_topmost: None,
@@ -120,21 +132,48 @@ impl GHelperApp {
             .unwrap_or(MoboFan::CpuFan)
     }
 
-    fn sync_backdrop(&mut self, ctx: &mut Context, idx: usize) {
+    fn sync_backdrop(&mut self, ctx: &mut Context, idx: usize, custom_path: &str) {
         let idx = idx.min(BACKDROPS.len().saturating_sub(1));
-        if self.backdrop_idx == idx && self.backdrop_img.is_some() {
-            return;
+        if self.backdrop_idx != idx || self.backdrop_img.is_none() {
+            if let Some(old) = self.backdrop_img.take() {
+                ctx.remove_image(old);
+            }
+            let rgba = BACKDROPS[idx].render(720, 480);
+            self.backdrop_img = Some(ctx.add_image(720, 480, rgba));
+            self.backdrop_idx = idx;
         }
-        if let Some(old) = self.backdrop_img.take() {
-            ctx.remove_image(old);
+
+        if self.custom_backdrop_path != custom_path {
+            self.custom_backdrop_path = custom_path.to_string();
+            if let Some(old) = self.custom_backdrop_img.take() {
+                ctx.remove_image(old);
+            }
+            self.custom_backdrop_err.clear();
+            if !custom_path.trim().is_empty() {
+                match load_custom_backdrop_image(custom_path) {
+                    Ok((w, h, rgba)) => {
+                        self.custom_backdrop_img = Some(ctx.add_image(w, h, rgba));
+                    }
+                    Err(e) => {
+                        self.custom_backdrop_err = e;
+                    }
+                }
+            }
         }
-        let rgba = BACKDROPS[idx].render(720, 480);
-        self.backdrop_img = Some(ctx.add_image(720, 480, rgba));
-        self.backdrop_idx = idx;
     }
 
     fn sync_theme(&mut self, ctx: &mut Context) {
-        let (dark, tint, reduce_tr, reduce_mo, backdrop, topmost) = {
+        let (
+            dark,
+            tint,
+            reduce_tr,
+            reduce_mo,
+            backdrop,
+            backdrop_img_path,
+            os_backdrop,
+            card_opacity,
+            topmost,
+        ) = {
             let c = self.ctrl.config.lock();
             (
                 c.dark_theme,
@@ -142,6 +181,9 @@ impl GHelperApp {
                 c.glass_reduce_transparency,
                 c.glass_reduce_motion,
                 c.glass_backdrop,
+                c.glass_backdrop_image.clone(),
+                c.glass_os_backdrop,
+                c.glass_card_opacity,
                 c.always_on_top,
             )
         };
@@ -151,12 +193,14 @@ impl GHelperApp {
         ctx.theme.reduce_transparency = reduce_tr;
         ctx.theme.reduce_motion = reduce_mo;
         ctx.theme.control_height = 34.0;
-        ctx.clear_color = if dark {
-            Color::hex(0x090B10)
-        } else {
-            Color::hex(0xEAEFF7)
-        };
-        self.sync_backdrop(ctx, backdrop);
+        ctx.theme.card_opacity = card_opacity;
+        ctx.clear_color = Color::TRANSPARENT;
+        self.sync_backdrop(ctx, backdrop, &backdrop_img_path);
+
+        if self.last_dwm_state != Some((os_backdrop, dark)) {
+            self.last_dwm_state = Some((os_backdrop, dark));
+            self.ctrl.apply_dwm_backdrop(os_backdrop, dark);
+        }
 
         if self.last_topmost != Some(topmost) {
             self.last_topmost = Some(topmost);
@@ -202,40 +246,77 @@ impl GHelperApp {
         }
     }
 
-    fn draw_background(&self, ctx: &mut Context) {
-        let r = ctx.screen.expand(64.0);
+    fn draw_background(&self, ctx: &mut Context, shell: Rect, shell_corner: f32) {
         let dark = ctx.theme.dark;
-        let mut p = ctx.background();
-        if let Some(id) = self.backdrop_img {
-            p.image(r, 0.0, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
-            let scrim = if dark {
-                Color::black(0.22)
-            } else {
-                Color::white(0.18)
-            };
-            p.fill(r, 0.0, scrim);
+        let (bg_op, shell_op) = {
+            let c = self.ctrl.config.lock();
+            (c.glass_backdrop_opacity, c.glass_shell_opacity)
+        };
+        let active_img = if !self.custom_backdrop_path.trim().is_empty() {
+            self.custom_backdrop_img.or(self.backdrop_img)
         } else {
-            p.gradient(
-                r,
-                0.0,
-                Color::hex(0x0B1020),
-                Color::hex(0x160B18),
-                vec2(0.4, 1.0),
-            );
-        }
+            self.backdrop_img
+        };
+
+        let mut p = ctx.background();
+        let mask = p.add_mask(shell, shell_corner, false, Default::default());
+        p.with_mask(mask, |p| {
+            if bg_op > 0.005 {
+                if let Some(id) = active_img {
+                    p.image(shell, 0.0, id, rect(0.0, 0.0, 1.0, 1.0), Color::white(bg_op));
+                }
+            }
+            if shell_op > 0.005 {
+                let veil = if dark {
+                    Color::rgba(0.05, 0.07, 0.11, shell_op)
+                } else {
+                    Color::rgba(0.96, 0.98, 1.0, shell_op)
+                };
+                p.fill(shell, 0.0, veil);
+            }
+        });
+        let rim_col = if dark {
+            Color::white(0.18)
+        } else {
+            Color::white(0.55)
+        };
+        p.stroke(shell, shell_corner, 1.0, rim_col);
     }
 
-    fn draw_telemetry_bar(&self, ctx: &mut Context, bar_rect: Rect) {
+    fn draw_unified_top_bar(&self, ctx: &mut Context, bar_rect: Rect) {
         let snap = self.ctrl.sensors.lock().clone();
         let mode = self.ctrl.config.lock().active_mode;
 
-        Panel::new("telemetry_bar", bar_rect)
+        Panel::new("unified_top_bar", bar_rect)
             .corner(Corner::Capsule)
-            .padding(10.0)
+            .padding(8.0)
             .adaptive()
             .show(ctx, |ui| {
+                let controls_w = 136.0;
+                let drag_rect = rect(
+                    bar_rect.min.x + 8.0,
+                    bar_rect.min.y,
+                    (bar_rect.width() - controls_w - 16.0).max(80.0),
+                    bar_rect.height(),
+                );
+                let drag_resp = ui.interact(ui.make_id("window_drag"), drag_rect, Sense::Press);
+                if drag_resp.double_clicked {
+                    ui.ctx.toggle_maximize();
+                } else if drag_resp.pressed {
+                    ui.ctx.drag_window();
+                }
+
                 ui.horizontal(|ui| {
-                    ui.space(4.0);
+                    ui.space(6.0);
+                    ui.styled_text(
+                        "G-HELPER",
+                        TextStyle::new(15.0).weight(Weight::Bold),
+                        ROG_RED,
+                    );
+                    status_pill(ui, "9800X3D", ROG_CYAN);
+
+                    ui.separator();
+
                     let cpu_t = snap
                         .cpu
                         .temp_c
@@ -296,9 +377,9 @@ impl GHelperApp {
                         .aio_pump_rpm
                         .map(|r| r.to_string())
                         .unwrap_or_else(|| "--".into());
-                    ui.caption(&format!("Fans: {f_cpu} / {f_cha} / {f_aio} RPM"));
+                    ui.caption(&format!("Fans: {f_cpu} / {f_cha} / {f_aio}"));
 
-                    ui.space(8.0);
+                    ui.space(6.0);
                     let mode_col = match mode {
                         PerformanceMode::Silent => ROG_GREEN,
                         PerformanceMode::Balanced => ROG_CYAN,
@@ -306,7 +387,132 @@ impl GHelperApp {
                     };
                     status_pill(ui, mode.label(), mode_col);
                 });
+
+                // Right-aligned integrated window controls inside the unified top bar
+                let right_rect = rect(
+                    bar_rect.max.x - controls_w - 8.0,
+                    bar_rect.min.y + 4.0,
+                    controls_w,
+                    bar_rect.height() - 8.0,
+                );
+                ui.row_in_rect("window_controls", right_rect, |ui| {
+                    let mut dark = self.ctrl.config.lock().dark_theme;
+                    let theme_icon = if dark { Icon::Moon } else { Icon::Sun };
+                    if ui
+                        .add(Button::icon_only(theme_icon).small())
+                        .on_hover_text(ui, "Toggle Dark / Light")
+                        .clicked()
+                    {
+                        dark = !dark;
+                        let mut c = self.ctrl.config.lock();
+                        c.dark_theme = dark;
+                        let _ = c.save();
+                    }
+                    if ui
+                        .add(Button::icon_only(Icon::Minus).small())
+                        .on_hover_text(ui, "Minimize")
+                        .clicked()
+                    {
+                        ui.ctx.minimize_window();
+                    }
+                    if ui
+                        .add(Button::icon_only(Icon::Window).small())
+                        .on_hover_text(ui, "Maximize / Restore")
+                        .clicked()
+                    {
+                        ui.ctx.toggle_maximize();
+                    }
+                    if ui
+                        .add(Button::icon_only(Icon::Close).small().tinted(ROG_RED))
+                        .on_hover_text(ui, "Hide to System Tray")
+                        .clicked()
+                    {
+                        ui.ctx.hide_window();
+                        self.ctrl.hide_window();
+                    }
+                });
             });
+    }
+
+    fn draw_resize_handles(&self, ctx: &mut Context) {
+        let s = ctx.screen;
+        let e = 6.0;
+        let c = 14.0;
+        let layer = ctx.layer(Id::new("resize_handles"), Order::Tooltip);
+
+        let zones = [
+            (
+                "nw",
+                rect(s.min.x, s.min.y, c, c),
+                ResizeDirection::NorthWest,
+                Cursor::ResizeNwSe,
+            ),
+            (
+                "ne",
+                rect(s.max.x - c, s.min.y, c, c),
+                ResizeDirection::NorthEast,
+                Cursor::ResizeNeSw,
+            ),
+            (
+                "sw",
+                rect(s.min.x, s.max.y - c, c, c),
+                ResizeDirection::SouthWest,
+                Cursor::ResizeNeSw,
+            ),
+            (
+                "se",
+                rect(s.max.x - c, s.max.y - c, c, c),
+                ResizeDirection::SouthEast,
+                Cursor::ResizeNwSe,
+            ),
+            (
+                "n",
+                rect(s.min.x + c, s.min.y, (s.width() - c * 2.0).max(0.0), e),
+                ResizeDirection::North,
+                Cursor::ResizeVertical,
+            ),
+            (
+                "s",
+                rect(
+                    s.min.x + c,
+                    s.max.y - e,
+                    (s.width() - c * 2.0).max(0.0),
+                    e,
+                ),
+                ResizeDirection::South,
+                Cursor::ResizeVertical,
+            ),
+            (
+                "w",
+                rect(s.min.x, s.min.y + c, e, (s.height() - c * 2.0).max(0.0)),
+                ResizeDirection::West,
+                Cursor::ResizeHorizontal,
+            ),
+            (
+                "e",
+                rect(
+                    s.max.x - e,
+                    s.min.y + c,
+                    e,
+                    (s.height() - c * 2.0).max(0.0),
+                ),
+                ResizeDirection::East,
+                Cursor::ResizeHorizontal,
+            ),
+        ];
+
+        for (tag, zrect, dir, cursor) in zones {
+            if !zrect.is_positive() {
+                continue;
+            }
+            let r = ctx.interact(Id::new(("resize", tag)), zrect, s, layer, Sense::Press);
+            if r.hovered {
+                ctx.cursor = cursor;
+            }
+            if r.pressed {
+                ctx.drag_resize_window(dir);
+            }
+        }
     }
 
     fn draw_sidebar(&mut self, ctx: &mut Context, side_rect: Rect) {
@@ -322,18 +528,9 @@ impl GHelperApp {
         let nvml_ok = self.ctrl.gpu.is_connected();
 
         Panel::new("sidebar", side_rect)
-            .corner(26.0)
-            .padding(14.0)
+            .corner(22.0)
+            .padding(12.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.styled_text(
-                        "G-HELPER",
-                        TextStyle::new(17.0).weight(Weight::Bold),
-                        ROG_RED,
-                    );
-                    status_pill(ui, "9800X3D", ROG_CYAN);
-                });
-
                 let (model_short, bios_cur) = updates::parse_bios_and_model(
                     &self.ctrl.sys_info.bios_version,
                     &self.ctrl.sys_info.model,
@@ -376,7 +573,7 @@ impl GHelperApp {
                     );
                 });
 
-                ui.space(4.0);
+                ui.space(2.0);
                 ui.separator();
                 ui.space(2.0);
 
@@ -395,8 +592,8 @@ impl GHelperApp {
 
                 // Bottom utility footer anchored inside the sidebar
                 let full = ui.max_rect;
-                let footer_h = 84.0;
-                if full.height() > 420.0 {
+                let footer_h = 54.0;
+                if full.height() > 360.0 {
                     let foot = rect(
                         full.min.x,
                         full.max.y - footer_h,
@@ -405,28 +602,16 @@ impl GHelperApp {
                     );
                     ui.in_rect("sidebar_footer", foot, |ui| {
                         ui.separator();
-                        let mut dark = self.ctrl.config.lock().dark_theme;
                         ui.horizontal(|ui| {
-                            let icon = if dark { Icon::Moon } else { Icon::Sun };
                             if ui
-                                .add(Button::icon_only(icon).small())
-                                .on_hover_text(ui, "Toggle Dark / Light Theme")
-                                .clicked()
-                            {
-                                dark = !dark;
-                                let mut c = self.ctrl.config.lock();
-                                c.dark_theme = dark;
-                                let _ = c.save();
-                            }
-                            if ui
-                                .add(Button::new("Hide").small().width(64.0))
+                                .add(Button::new("Hide").small().width(86.0))
                                 .on_hover_text(ui, "Minimize to System Tray")
                                 .clicked()
                             {
                                 self.ctrl.hide_window();
                             }
                             if ui
-                                .add(Button::new("Quit").small().tinted(ROG_RED).width(58.0))
+                                .add(Button::new("Quit").small().tinted(ROG_RED).width(80.0))
                                 .clicked()
                             {
                                 self.ctrl.request_quit();
@@ -2184,7 +2369,7 @@ impl GHelperApp {
 
         ui.grid(2, 12.0, |ui, col| {
             if col == 0 {
-                section(ui, "Liquid Glass & Appearance", |ui| {
+                section(ui, "Glass, Transparency & Backdrop", |ui| {
                     let mut dark_idx = if cfg.dark_theme { 0 } else { 1 };
                     if ui
                         .add(Segmented::new(&mut dark_idx, &["Dark", "Light"]))
@@ -2194,21 +2379,115 @@ impl GHelperApp {
                         dirty = true;
                     }
 
-                    ui.caption("Refractive Backdrop:");
+                    ui.caption("OS Window Transparency:");
+                    let mut os_idx = OsBackdropMode::ALL
+                        .iter()
+                        .position(|&m| m == cfg.glass_os_backdrop)
+                        .unwrap_or(0);
+                    let os_labels: Vec<&str> =
+                        OsBackdropMode::ALL.iter().map(|m| m.label()).collect();
+                    if ui.add(Segmented::new(&mut os_idx, &os_labels)).changed() {
+                        cfg.glass_os_backdrop = OsBackdropMode::ALL[os_idx];
+                        dirty = true;
+                    }
+
+                    ui.caption("Imposed Glassy Backdrop:");
                     ui.horizontal(|ui| {
+                        let none_active = cfg.glass_backdrop_opacity < 0.01;
+                        let none_btn = if none_active {
+                            Button::new("None").small().prominent()
+                        } else {
+                            Button::new("None").small()
+                        };
+                        if ui.add(none_btn).clicked() {
+                            cfg.glass_backdrop_opacity = 0.0;
+                            dirty = true;
+                        }
+
                         for (i, b) in BACKDROPS.iter().enumerate() {
-                            let btn = if cfg.glass_backdrop == i {
+                            let active = cfg.glass_backdrop_opacity >= 0.01
+                                && cfg.glass_backdrop_image.trim().is_empty()
+                                && cfg.glass_backdrop == i;
+                            let btn = if active {
                                 Button::new(b.name).small().prominent()
                             } else {
                                 Button::new(b.name).small()
                             };
                             if ui.add(btn).clicked() {
                                 cfg.glass_backdrop = i;
+                                cfg.glass_backdrop_image.clear();
                                 cfg.dark_theme = b.dark;
+                                if cfg.glass_backdrop_opacity < 0.05 {
+                                    cfg.glass_backdrop_opacity = 0.55;
+                                }
                                 dirty = true;
                             }
                         }
                     });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::new("Custom Image...").icon(Icon::Photo).small())
+                            .clicked()
+                        {
+                            if let Some(chosen) = pick_backdrop_image_dialog() {
+                                cfg.glass_backdrop_image = chosen;
+                                if cfg.glass_backdrop_opacity < 0.05 {
+                                    cfg.glass_backdrop_opacity = 0.55;
+                                }
+                                dirty = true;
+                            }
+                        }
+                        if !cfg.glass_backdrop_image.trim().is_empty() {
+                            let name = std::path::Path::new(&cfg.glass_backdrop_image)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image");
+                            ui.caption(name);
+                            if ui.add(Button::new("Clear").small()).clicked() {
+                                cfg.glass_backdrop_image.clear();
+                                dirty = true;
+                            }
+                        }
+                    });
+                    if !self.custom_backdrop_err.is_empty() {
+                        ui.styled_text(
+                            &self.custom_backdrop_err,
+                            TextStyle::new(ui.ctx.theme.caption_size),
+                            ROG_AMBER,
+                        );
+                    }
+
+                    let mut bg_pct = cfg.glass_backdrop_opacity * 100.0;
+                    if labeled_slider_f32(
+                        ui,
+                        "Backdrop Opacity",
+                        &mut bg_pct,
+                        0.0..=100.0,
+                        "%",
+                        0,
+                    )
+                    .changed()
+                    {
+                        cfg.glass_backdrop_opacity = (bg_pct / 100.0).clamp(0.0, 1.0);
+                        dirty = true;
+                    }
+
+                    let mut veil_pct = cfg.glass_shell_opacity * 100.0;
+                    if labeled_slider_f32(ui, "Shell Veil", &mut veil_pct, 0.0..=100.0, "%", 0)
+                        .changed()
+                    {
+                        cfg.glass_shell_opacity = (veil_pct / 100.0).clamp(0.0, 1.0);
+                        dirty = true;
+                    }
+
+                    let mut card_pct = cfg.glass_card_opacity * 100.0;
+                    if labeled_slider_f32(ui, "Card Opacity", &mut card_pct, 10.0..=100.0, "%", 0)
+                        .changed()
+                    {
+                        cfg.glass_card_opacity = (card_pct / 100.0).clamp(0.10, 1.0);
+                        dirty = true;
+                    }
 
                     let mut tint_pct = cfg.glass_tint * 100.0;
                     if labeled_slider_f32(ui, "Glass Frost", &mut tint_pct, 0.0..=100.0, "%", 0)
@@ -2692,9 +2971,14 @@ impl App for GHelperApp {
                 if !self.start_minimized {
                     self.ctrl.snap_window_bottom_right(hwnd);
                 }
-                let topmost = self.ctrl.config.lock().always_on_top;
+                let (topmost, os_backdrop, dark) = {
+                    let c = self.ctrl.config.lock();
+                    (c.always_on_top, c.glass_os_backdrop, c.dark_theme)
+                };
                 self.last_topmost = Some(topmost);
                 self.ctrl.set_always_on_top(topmost);
+                self.last_dwm_state = Some((os_backdrop, dark));
+                self.ctrl.apply_dwm_backdrop(os_backdrop, dark);
             }
         }
     }
@@ -2725,20 +3009,32 @@ impl App for GHelperApp {
             .unwrap_or_default();
         if matches!(ext.as_str(), "gif" | "png" | "jpg" | "jpeg" | "bmp") {
             let p_str = path.to_string_lossy().to_string();
-            {
-                let mut c = self.ctrl.config.lock();
-                c.matrix.media_path = p_str;
-                c.matrix.mode = MatrixMode::CustomMedia;
-                c.matrix.enabled = true;
-                let _ = c.save();
-            }
-            self.tab_idx = 2;
-            self.on_tab_changed();
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("media");
-            ctx.toast(Some(Icon::Photo), format!("Loaded matrix media: {name}"));
+                .unwrap_or("image");
+            if self.tab() == Tab::System && ext != "gif" {
+                {
+                    let mut c = self.ctrl.config.lock();
+                    c.glass_backdrop_image = p_str;
+                    if c.glass_backdrop_opacity < 0.05 {
+                        c.glass_backdrop_opacity = 0.55;
+                    }
+                    let _ = c.save();
+                }
+                ctx.toast(Some(Icon::Photo), format!("Imposed backdrop: {name}"));
+            } else {
+                {
+                    let mut c = self.ctrl.config.lock();
+                    c.matrix.media_path = p_str;
+                    c.matrix.mode = MatrixMode::CustomMedia;
+                    c.matrix.enabled = true;
+                    let _ = c.save();
+                }
+                self.tab_idx = 2;
+                self.on_tab_changed();
+                ctx.toast(Some(Icon::Photo), format!("Loaded matrix media: {name}"));
+            }
         }
     }
 
@@ -2750,28 +3046,48 @@ impl App for GHelperApp {
             .matrix_tab_active
             .store(self.tab() == Tab::Matrix, Ordering::Relaxed);
 
-        self.draw_background(ctx);
+        let os_backdrop = self.ctrl.config.lock().glass_os_backdrop;
+        let shell = if os_backdrop == OsBackdropMode::Clear {
+            ctx.screen.shrink(4.0)
+        } else {
+            ctx.screen
+        };
+        let shell_corner = if os_backdrop == OsBackdropMode::Clear {
+            24.0
+        } else {
+            10.0
+        };
 
-        let screen = ctx.screen;
-        let w = screen.width();
-        let h = screen.height();
-        let pad = 14.0;
-        let sidebar_w = 218.0;
+        self.draw_background(ctx, shell, shell_corner);
 
-        let side_rect = rect(pad, pad, sidebar_w - pad, (h - pad * 2.0).max(220.0));
-        let content_x = sidebar_w + pad;
-        let content_w = (w - content_x).max(320.0);
-        let page_rect = rect(content_x, 0.0, content_w, h);
-        let bar_rect = rect(content_x + pad, pad, (content_w - pad * 2.0).max(260.0), 48.0);
+        let pad = 12.0;
+        let top_h = 46.0;
+        let top_rect = rect(
+            shell.min.x + pad,
+            shell.min.y + 10.0,
+            (shell.width() - pad * 2.0).max(280.0),
+            top_h,
+        );
+        let sidebar_w = 204.0;
+        let body_top = top_rect.max.y + 10.0;
+        let side_rect = rect(
+            shell.min.x + pad,
+            body_top,
+            sidebar_w,
+            (shell.max.y - body_top - pad).max(200.0),
+        );
+        let content_x = side_rect.max.x + 8.0;
+        let content_w = (shell.max.x - content_x - 4.0).max(320.0);
+        let page_rect = rect(content_x, shell.min.y, content_w, shell.height());
 
-        // 1. Main scrolling content first so floating glass chrome refracts it cleanly
+        // 1. Main scrolling content first so unified top bar refracts it cleanly
         region(ctx, "page", page_rect, |ui| {
             ScrollArea::new()
                 .id("main_scroll")
-                .insets(74.0, 18.0)
-                .fade(54.0, 16.0)
+                .insets(top_h + 22.0, 18.0)
+                .fade(56.0, 16.0)
                 .show(ui, |ui| {
-                    ui.padded(vec2(14.0, 0.0), |ui| match self.tab() {
+                    ui.padded(vec2(10.0, 0.0), |ui| match self.tab() {
                         Tab::Control => self.draw_control_tab(ui),
                         Tab::FansPower => self.draw_fans_power_tab(ui),
                         Tab::Matrix => self.draw_matrix_tab(ui),
@@ -2783,9 +3099,10 @@ impl App for GHelperApp {
                 });
         });
 
-        // 2. Floating Liquid Glass top telemetry pill & left sidebar
-        self.draw_telemetry_bar(ctx, bar_rect);
+        // 2. Unified Liquid Glass top bar (brand + telemetry + drag + window controls), sidebar & resize handles
+        self.draw_unified_top_bar(ctx, top_rect);
         self.draw_sidebar(ctx, side_rect);
+        self.draw_resize_handles(ctx);
 
         let refresh_ms = if self.tab() == Tab::Matrix { 50 } else { 500 };
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));

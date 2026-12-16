@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, FanCurve, MatrixMode, PerformanceMode};
+use crate::config::{AppConfig, FanCurve, MatrixMode, OsBackdropMode, PerformanceMode};
 use crate::hardware::aura::AuraControl;
 use crate::hardware::controllers::{self, ControllerKind, ControllerRoster};
 use crate::hardware::display::{self, DisplayInfo};
@@ -23,8 +23,14 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::core::BOOL;
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::core::BOOL;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, PostMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowPos,
@@ -628,6 +634,51 @@ impl Controller {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn apply_dwm_backdrop(&self, mode: OsBackdropMode, dark: bool) {
+        if let Some(hwnd) = self.resolve_hwnd() {
+            unsafe {
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+                let dark_val: i32 = if dark { 1 } else { 0 };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&dark_val as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+
+                let corner = match mode {
+                    OsBackdropMode::Clear => DWMWCP_DONOTROUND,
+                    OsBackdropMode::Acrylic | OsBackdropMode::Mica => DWMWCP_ROUND,
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    std::ptr::addr_of!(corner).cast(),
+                    std::mem::size_of_val(&corner) as u32,
+                );
+
+                let sys_backdrop = match mode {
+                    OsBackdropMode::Clear => DWMSBT_NONE,
+                    OsBackdropMode::Acrylic => DWMSBT_TRANSIENTWINDOW,
+                    OsBackdropMode::Mica => DWMSBT_MAINWINDOW,
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    std::ptr::addr_of!(sys_backdrop).cast(),
+                    std::mem::size_of_val(&sys_backdrop) as u32,
                 );
             }
         }

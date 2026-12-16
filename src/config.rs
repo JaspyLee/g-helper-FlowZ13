@@ -474,6 +474,29 @@ impl Default for MatrixConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OsBackdropMode {
+    Clear,
+    Acrylic,
+    Mica,
+}
+
+impl OsBackdropMode {
+    pub const ALL: [OsBackdropMode; 3] = [
+        OsBackdropMode::Clear,
+        OsBackdropMode::Acrylic,
+        OsBackdropMode::Mica,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OsBackdropMode::Clear => "Clear Glass",
+            OsBackdropMode::Acrylic => "Win11 Acrylic",
+            OsBackdropMode::Mica => "Win11 Mica",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -498,6 +521,11 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub start_minimized: bool,
     pub glass_backdrop: usize,
+    pub glass_backdrop_opacity: f32,
+    pub glass_backdrop_image: String,
+    pub glass_os_backdrop: OsBackdropMode,
+    pub glass_shell_opacity: f32,
+    pub glass_card_opacity: f32,
     pub glass_tint: f32,
     pub glass_reduce_transparency: bool,
     pub glass_reduce_motion: bool,
@@ -532,6 +560,11 @@ impl Default for AppConfig {
             always_on_top: false,
             start_minimized: false,
             glass_backdrop: 0,
+            glass_backdrop_opacity: 0.0,
+            glass_backdrop_image: String::new(),
+            glass_os_backdrop: OsBackdropMode::Clear,
+            glass_shell_opacity: 0.18,
+            glass_card_opacity: 0.52,
             glass_tint: 0.35,
             glass_reduce_transparency: false,
             glass_reduce_motion: false,
@@ -619,6 +652,21 @@ impl AppConfig {
             self.matrix.screen_gamma = self.matrix.screen_gamma.clamp(0.5, 2.2);
         }
         self.glass_backdrop = self.glass_backdrop.min(3);
+        if !self.glass_backdrop_opacity.is_finite() {
+            self.glass_backdrop_opacity = 0.0;
+        } else {
+            self.glass_backdrop_opacity = self.glass_backdrop_opacity.clamp(0.0, 1.0);
+        }
+        if !self.glass_shell_opacity.is_finite() {
+            self.glass_shell_opacity = 0.18;
+        } else {
+            self.glass_shell_opacity = self.glass_shell_opacity.clamp(0.0, 1.0);
+        }
+        if !self.glass_card_opacity.is_finite() {
+            self.glass_card_opacity = 0.52;
+        } else {
+            self.glass_card_opacity = self.glass_card_opacity.clamp(0.10, 1.0);
+        }
         if !self.glass_tint.is_finite() {
             self.glass_tint = 0.35;
         } else {

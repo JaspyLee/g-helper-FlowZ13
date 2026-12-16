@@ -6,7 +6,7 @@ description = "Lightweight pure-Rust hardware control center for AMD Ryzen 7 980
 license = "GPL-3.0-or-later"
 
 [dependencies]
-rust-glass = { git = "https://github.com/MasterKPG/rust-glass" }
+rust-glass = { path = "vendor/rust-glass" }
 tray-icon = "0.20"
 muda = "0.16"
 serde = { version = "1", features = ["derive"] }
@@ -31,10 +31,12 @@ features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_Security",
     "Win32_System_Com",

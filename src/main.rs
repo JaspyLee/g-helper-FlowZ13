@@ -154,12 +154,14 @@ fn main() {
         vsync: true,
         low_power: false,
         visible: !start_minimized,
+        decorations: false,
+        transparent: true,
         icon: Some(rust_glass::WindowIcon {
             width: w,
             height: h,
             rgba,
         }),
-        title_bar_follows_theme: true,
+        title_bar_follows_theme: false,
         ..Default::default()
     };
 
