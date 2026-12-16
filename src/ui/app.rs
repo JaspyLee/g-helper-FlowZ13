@@ -3540,4 +3540,170 @@ mod tests {
             "expected vivid refracted color spread across glass lens, got max_spread={max_spread}"
         );
     }
+
+    #[test]
+    #[ignore]
+    fn capture_readme_screenshots() {
+        use crate::hardware::matrix::{MatrixPreviewFrame, MatrixRenderer};
+        use crate::hardware::mobo::MoboSensors;
+        use crate::hardware::sensors::SensorSnapshot;
+
+        let ctrl = Controller::new();
+        {
+            let mut c = ctrl.config.lock();
+            c.dark_theme = true;
+            c.glass_os_backdrop = OsBackdropMode::Clear;
+            c.glass_backdrop_opacity = 0.0;
+            c.glass_shell_opacity = 0.12;
+            c.glass_card_opacity = 0.48;
+            c.glass_tint = 0.16;
+            c.glass_liquidity = 0.85;
+            c.glass_liquid_cards = true;
+            c.glass_desktop_lens = false; // We inject synthetic desktop backdrop directly
+            c.active_mode = PerformanceMode::Balanced;
+        }
+        {
+            let mut s = ctrl.sensors.lock();
+            if s.cpu.temp_c.is_none() {
+                s.cpu.temp_c = Some(54.0);
+            }
+            if s.cpu.ppt_w.is_none() {
+                s.cpu.ppt_w = Some(68.4);
+            }
+            if s.cpu.tdc_a.is_none() {
+                s.cpu.tdc_a = Some(46.0);
+            }
+            if s.cpu.edc_a.is_none() {
+                s.cpu.edc_a = Some(72.0);
+            }
+            if s.cpu.fmax_mhz.is_none() {
+                s.cpu.fmax_mhz = Some(5225);
+            }
+            if s.cpu.vcore_v.is_none() {
+                s.cpu.vcore_v = Some(1.16);
+            }
+            if s.gpu.is_none() {
+                s.gpu = Some(crate::hardware::gpu::GpuTelemetry {
+                    name: "NVIDIA GeForce RTX 5070 Ti".into(),
+                    temp_c: Some(44.0),
+                    fan_percent: Some(32),
+                    power_w: Some(48.5),
+                    power_limit_w: 280,
+                    min_power_w: 250,
+                    max_power_w: 300,
+                    core_clock_mhz: Some(2610),
+                    mem_clock_mhz: Some(14001),
+                    vram_used_mb: Some(3240),
+                    vram_total_mb: Some(16303),
+                    utilization_pct: Some(12),
+                });
+            }
+            if s.mobo.cpu_fan_rpm.is_none() {
+                s.mobo = MoboSensors {
+                    cpu_fan_rpm: Some(980),
+                    chassis_fan_rpm: Some(840),
+                    aio_pump_rpm: Some(2350),
+                    vrm_fan_rpm: Some(1120),
+                    mobo_temp_c: Some(36.0),
+                    t_sensor_temp_c: Some(33.0),
+                    vrm_temp_c: Some(42.0),
+                };
+            }
+        }
+        {
+            let m_cfg = ctrl.config.lock().matrix.clone();
+            let snap: SensorSnapshot = ctrl.sensors.lock().clone();
+            let mut renderer = MatrixRenderer::new();
+            let grid = renderer.render_grid(&m_cfg, &snap);
+            *ctrl.matrix_preview.lock() = MatrixPreviewFrame { grid };
+        }
+
+        let win_w = 1040u32;
+        let win_h = 700u32;
+        let pad = 44u32;
+        let canvas_w = win_w + pad * 2;
+        let canvas_h = win_h + pad * 2;
+
+        // Build a rich dark obsidian + crimson/cyan diagonal light wallpaper canvas
+        // so curved glass rims & optical lensing show unmistakably.
+        let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                let u = x as f32 / canvas_w as f32;
+                let v = y as f32 / canvas_h as f32;
+                let d1 = ((u * 1.15 + v * 0.85 - 0.82) * 5.0).powi(2);
+                let d2 = (((1.0 - u) * 0.9 + v * 1.1 - 0.95) * 4.5).powi(2);
+                let streak1 = (-d1).exp();
+                let streak2 = (-d2).exp();
+                let wave = (u * 12.0 + v * 7.0).sin() * 0.5 + 0.5;
+                let grid = if x % 48 == 0 || y % 48 == 0 { 0.05 } else { 0.0 };
+                let r = (12.0 + streak1 * 175.0 + streak2 * 24.0 + wave * 12.0 + grid * 255.0)
+                    .clamp(0.0, 255.0) as u8;
+                let g = (15.0 + streak1 * 28.0 + streak2 * 145.0 + wave * 16.0 + grid * 255.0)
+                    .clamp(0.0, 255.0) as u8;
+                let b = (26.0 + streak1 * 58.0 + streak2 * 210.0 + wave * 28.0 + grid * 255.0)
+                    .clamp(0.0, 255.0) as u8;
+                let idx = ((y * canvas_w + x) * 4) as usize;
+                canvas[idx] = r;
+                canvas[idx + 1] = g;
+                canvas[idx + 2] = b;
+                canvas[idx + 3] = 255;
+            }
+        }
+
+        // Extract exact window-aligned backdrop for GPU refraction compositing
+        let mut win_bg = Vec::with_capacity((win_w * win_h * 4) as usize);
+        for y in 0..win_h {
+            let cy = y + pad;
+            let row_start = ((cy * canvas_w + pad) * 4) as usize;
+            win_bg.extend_from_slice(&canvas[row_start..row_start + (win_w * 4) as usize]);
+        }
+
+        let mut h = Headless::new(win_w, win_h, 1.0).expect("headless wgpu");
+        let mut app = GHelperApp::new(ctrl.clone(), false, false);
+        let bg_id = h.ctx.add_image(win_w, win_h, win_bg);
+        app.desktop_lens_img = Some(bg_id);
+        h.ctx.set_refraction_backdrop(Some(bg_id));
+        h.ctx.set_refraction_uv([0.0, 0.0, 1.0, 1.0]);
+
+        std::fs::create_dir_all(r"P:\g-helper-X3D\docs\screenshots")
+            .expect("create docs/screenshots");
+
+        let shots = [
+            (0usize, "control-dashboard.png"),
+            (1usize, "fans-power.png"),
+            (2usize, "pixel-matrix.png"),
+            (5usize, "liquid-glass-system.png"),
+        ];
+
+        for (tab, filename) in shots {
+            app.tab_idx = tab;
+            app.on_tab_changed();
+            for _ in 0..18 {
+                h.step(&mut app, 1.0 / 60.0, &[]);
+                h.ctx.set_refraction_backdrop(Some(bg_id));
+                h.ctx.set_refraction_uv([0.0, 0.0, 1.0, 1.0]);
+            }
+            let fg = h.pixels();
+            let mut out = canvas.clone();
+            for y in 0..win_h {
+                for x in 0..win_w {
+                    let f_idx = ((y * win_w + x) * 4) as usize;
+                    let c_idx = (((y + pad) * canvas_w + (x + pad)) * 4) as usize;
+                    let a = fg[f_idx + 3] as u32;
+                    let inv = 255 - a;
+                    for ch in 0..3 {
+                        let blended = (fg[f_idx + ch] as u32)
+                            + ((out[c_idx + ch] as u32 * inv + 127) / 255);
+                        out[c_idx + ch] = blended.min(255) as u8;
+                    }
+                    out[c_idx + 3] = 255;
+                }
+            }
+            let img = image::RgbaImage::from_raw(canvas_w, canvas_h, out)
+                .expect("rgba image");
+            let path = format!(r"P:\g-helper-X3D\docs\screenshots\{filename}");
+            img.save(&path).expect("save screenshot");
+        }
+    }
 }

@@ -1,4 +1,4 @@
-/// Embedded official G-Helper multi-resolution icon (`64x64`, `128x128`, `256x256`).
+/// Embedded G-Helper X3D multi-resolution icon (`64x64`, `128x128`, `256x256`).
 static FAVICON_ICO: &[u8] = include_bytes!("../../assets/favicon.ico");
 
 /// Decodes a 32-bit uncompressed BGRA DIB entry from an ICO file matching `target_size`
