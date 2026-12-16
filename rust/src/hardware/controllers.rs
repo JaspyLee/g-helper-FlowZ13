@@ -29,8 +29,8 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetProductString, HidD_GetSerialNumberString, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS,
     PHIDP_PREPARSED_DATA,
 };
-use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Devices::Properties::DEVPROPTYPE;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, DEVPROPKEY, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -521,11 +521,11 @@ pub fn scan_controllers() -> ControllerRoster {
             Size: size_of::<HIDD_ATTRIBUTES>() as u32,
             ..Default::default()
         };
-        let got_attrs = unsafe { HidD_GetAttributes(h, &mut attrs) }.as_bool();
+        let got_attrs = unsafe { HidD_GetAttributes(h, &mut attrs) };
 
         let mut is_gamepad_usage = false;
         let mut preparsed = PHIDP_PREPARSED_DATA::default();
-        if unsafe { HidD_GetPreparsedData(h, &mut preparsed) }.as_bool() {
+        if unsafe { HidD_GetPreparsedData(h, &mut preparsed) } {
             let mut caps = HIDP_CAPS::default();
             if unsafe { HidP_GetCaps(preparsed, &mut caps) }.is_ok() {
                 // Generic Desktop (0x01) -> Game Pad (0x05) or Joystick (0x04)
@@ -590,9 +590,7 @@ pub fn scan_controllers() -> ControllerRoster {
 
 fn read_hid_serial(h: windows::Win32::Foundation::HANDLE) -> String {
     let mut buf = [0u16; 64];
-    if unsafe { HidD_GetSerialNumberString(h, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) }
-        .as_bool()
-    {
+    if unsafe { HidD_GetSerialNumberString(h, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) } {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end]).trim().to_string()
     } else {
@@ -602,9 +600,7 @@ fn read_hid_serial(h: windows::Win32::Foundation::HANDLE) -> String {
 
 fn read_hid_product(h: windows::Win32::Foundation::HANDLE) -> String {
     let mut buf = [0u16; 128];
-    if unsafe { HidD_GetProductString(h, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) }
-        .as_bool()
-    {
+    if unsafe { HidD_GetProductString(h, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) } {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end]).trim().to_string()
     } else {

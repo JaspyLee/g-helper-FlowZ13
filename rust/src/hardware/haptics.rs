@@ -198,7 +198,7 @@ fn open_hid_rw(device_path: &str) -> Result<HANDLE, String> {
 fn hid_output_report_len(h: HANDLE) -> usize {
     let mut preparsed = PHIDP_PREPARSED_DATA::default();
     let mut out_len = 0usize;
-    if unsafe { HidD_GetPreparsedData(h, &mut preparsed) }.as_bool() {
+    if unsafe { HidD_GetPreparsedData(h, &mut preparsed) } {
         let mut caps = HIDP_CAPS::default();
         if unsafe { HidP_GetCaps(preparsed, &mut caps) }.is_ok() {
             out_len = caps.OutputReportByteLength as usize;
@@ -228,8 +228,7 @@ fn write_hid_output(h: HANDLE, payload: &[u8]) -> Result<(), String> {
     }
 
     // Fallback to HID control transfer (`HidD_SetOutputReport`)
-    let set_ok =
-        unsafe { HidD_SetOutputReport(h, slice.as_ptr().cast(), slice.len() as u32) }.as_bool();
+    let set_ok = unsafe { HidD_SetOutputReport(h, slice.as_ptr().cast(), slice.len() as u32) };
     if set_ok {
         Ok(())
     } else {

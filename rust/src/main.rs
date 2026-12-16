@@ -22,27 +22,77 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(0xFFFF_FFFF);
+    }
+}
+
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        log_info!("PANIC: {info}");
+    }));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // Headless CLI actions (great for Task Scheduler startup battery limit or quick scripting)
     if let Some(cmd) = args.first().map(|s| s.as_str()) {
         match cmd {
             "--charge" | "charge" => {
+                attach_parent_console();
                 run_charge_only();
                 return;
             }
             "--info" | "info" => {
+                attach_parent_console();
                 run_diagnostics();
+                return;
+            }
+            "--check-updates" | "check-updates" => {
+                attach_parent_console();
+                let info = SystemInfo::detect();
+                let snap = hardware::updates::check_all_updates(&info.bios_version, &info.model);
+                println!(
+                    "Updates for {} (BIOS {}): {} BIOS, {} drivers, {} new",
+                    snap.model_short,
+                    snap.bios_current,
+                    snap.bios_items.len(),
+                    snap.driver_items.len(),
+                    snap.new_updates_count()
+                );
+                for item in snap.bios_items.iter().chain(snap.driver_items.iter()) {
+                    println!(
+                        "  [{:?}] [{}] {} | web={} | inst={:?}",
+                        item.status, item.category, item.title, item.version, item.installed_version
+                    );
+                }
+                if let Some(err) = snap.last_error {
+                    eprintln!("Errors: {err}");
+                }
                 return;
             }
             "--mode" => {
                 if let Some(m) = args.get(1) {
+                    attach_parent_console();
                     run_cli_mode(m);
                     return;
                 }
             }
+            "--toggle-display" | "toggle-display" => {
+                attach_parent_console();
+                let state = display::query_builtin_display_state();
+                match display::set_internal_display_enabled(!state.internal_active) {
+                    Ok(msg) => println!("{msg}"),
+                    Err(e) => eprintln!("{e}"),
+                }
+                return;
+            }
             "--wake-tv" | "wake-tv" => {
+                attach_parent_console();
                 let cfg = AppConfig::load();
                 match hardware::tv_wake::execute_tv_wake(
                     &cfg.tv_wake,
@@ -54,6 +104,7 @@ fn main() {
                 return;
             }
             "--help" | "-h" => {
+                attach_parent_console();
                 println!(
                     "g-helper-z13 {}\n\
                      Usage:\n  \
@@ -61,7 +112,9 @@ fn main() {
                      g-helper-z13 --minimized       Start hidden in system tray\n  \
                      g-helper-z13 --charge          Apply saved battery charge limit & exit\n  \
                      g-helper-z13 --mode <m>        Set silent|balanced|turbo & exit\n  \
+                     g-helper-z13 --toggle-display  Shut off or re-enable built-in display & exit\n  \
                      g-helper-z13 --wake-tv         Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
+                     g-helper-z13 --check-updates   Query ASUS BIOS/Driver updates & exit\n  \
                      g-helper-z13 --info            Print live Flow Z13 hardware diagnostics",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -98,42 +151,32 @@ fn main() {
     let _tray_handles = tray::create_tray(ctrl.clone());
 
     let (rgba, w, h) = window_icon_rgba();
-    let icon_data = egui::IconData {
-        rgba,
-        width: w,
-        height: h,
-    };
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(WINDOW_TITLE)
-        .with_inner_size([460.0, 620.0])
-        .with_min_inner_size([420.0, 520.0])
-        .with_resizable(true)
-        .with_visible(!start_minimized)
-        .with_icon(icon_data);
-    if start_minimized {
-        // Place off-screen until first user-triggered open so eframe's post-frame-1
-        // auto-show never flashes on screen before SW_HIDE takes effect.
-        viewport = viewport.with_position([-32000.0, -32000.0]);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
+    let options = rust_glass::Options {
+        title: WINDOW_TITLE.to_string(),
+        size: (980.0, 680.0),
+        min_size: (760.0, 560.0),
+        vsync: true,
+        low_power: false,
+        visible: !start_minimized,
+        decorations: false,
+        transparent: true,
+        icon: Some(rust_glass::WindowIcon {
+            width: w,
+            height: h,
+            rgba,
+        }),
+        title_bar_follows_theme: false,
         ..Default::default()
     };
 
-    let app_ctrl = ctrl.clone();
-    let res = eframe::run_native(
-        "G-Helper Z13",
+    let res = rust_glass::run(
         options,
-        Box::new(move |cc| {
-            app_ctrl.attach_ui_context(cc.egui_ctx.clone(), start_minimized);
-            Ok(Box::new(GHelperApp::new(app_ctrl, start_minimized)))
-        }),
+        GHelperApp::new(ctrl.clone(), start_minimized, is_relaunch),
     );
 
     ctrl.shutdown();
     if let Err(e) = res {
-        log_info!("eframe exited with error: {e}");
+        log_info!("UI runtime exited with error: {e}");
     }
 }
 
@@ -180,21 +223,47 @@ fn run_diagnostics() {
     let smu = RyzenSmu::new();
     let snap = sensors::read_sensors(&acpi);
     let disp = display::find_internal_display();
+    let bstate = display::query_builtin_display_state();
     let vram = acpi.get_vram_config();
     let hids = hid::enumerate_asus_hid(None);
 
     println!("=== G-Helper Z13 Diagnostics ===");
-    println!("Model        : {} (Z13={}, GZ302E={})", info.model, info.is_z13, info.is_gz302e);
+    println!(
+        "Model        : {} (Z13={}, GZ302E={})",
+        info.model, info.is_z13, info.is_gz302e
+    );
     println!("BIOS         : {}", info.bios_version);
     println!("CPU          : {}", info.cpu_name);
     println!("Elevated     : {}", hardware::services::is_elevated());
-    println!("ASUS ACPI    : {}", if acpi.is_connected() { "Connected" } else { "Unavailable" });
-    println!("PawnIO SMU   : {:?} ({})", smu.status(), smu.info_summary().unwrap_or_else(|| "n/a".into()));
+    println!(
+        "ASUS ACPI    : {}",
+        if acpi.is_connected() {
+            "Connected"
+        } else {
+            "Unavailable"
+        }
+    );
+    println!(
+        "PawnIO SMU   : {:?} ({})",
+        smu.status(),
+        smu.info_summary().unwrap_or_else(|| "n/a".into())
+    );
     println!("APU Temp     : {:?}", snap.cpu_temp_c);
-    println!("Fans (RPM)   : CPU={:?} GPU={:?}", snap.cpu_fan_rpm, snap.gpu_fan_rpm);
+    println!(
+        "Fans (RPM)   : CPU={:?} GPU={:?}",
+        snap.cpu_fan_rpm, snap.gpu_fan_rpm
+    );
     println!(
         "Battery      : {:?}% | Rate={:?}W | Source={:?}",
         snap.battery_percent, snap.battery_rate_w, snap.power_source
+    );
+    println!(
+        "Display Topo : internal={} (active={}) | external={} (active={}, count={})",
+        bstate.has_internal,
+        bstate.internal_active,
+        bstate.external_connected,
+        bstate.external_active,
+        bstate.external_count
     );
     if let Some(d) = disp {
         println!(
@@ -203,7 +272,10 @@ fn run_diagnostics() {
         );
     }
     if let Some(v) = vram {
-        println!("APU VRAM     : current_raw={} options={:?}", v.current_raw, v.options);
+        println!(
+            "APU VRAM     : current_raw={} options={:?}",
+            v.current_raw, v.options
+        );
     }
     println!("ASUS HIDs    : {} vendor endpoint(s)", hids.len());
     println!(

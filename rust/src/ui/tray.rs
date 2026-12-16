@@ -1,6 +1,7 @@
 use crate::config::PerformanceMode;
 use crate::controller::Controller;
 use crate::hardware::controllers::{MAX_BT_CONTROLLERS, MAX_TOTAL_CONTROLLERS};
+use crate::hardware::display::BuiltInDisplayState;
 use crate::hardware::tv_wake::TvWakeTrigger;
 use crate::ui::icon::tray_icon_rgba;
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -36,6 +37,18 @@ fn format_controllers_status_label(total: usize, bt: usize, usb: usize) -> Strin
     }
 }
 
+fn format_builtin_display_menu(state: &BuiltInDisplayState) -> (&'static str, bool) {
+    if !state.has_internal {
+        ("Built-In Display: Unavailable", false)
+    } else if !state.internal_active {
+        ("Turn On Built-In Display", true)
+    } else if state.external_connected {
+        ("Shut Off Built-In Display", true)
+    } else {
+        ("Shut Off Built-In Display (No External)", false)
+    }
+}
+
 pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -55,6 +68,8 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
                 let r = ctrl.controller_roster.lock();
                 (r.total_count(), r.bt_count(), r.usb_count())
             };
+            let init_disp_state = ctrl.builtin_display.lock().clone();
+            let (init_disp_lbl, init_disp_en) = format_builtin_display_menu(&init_disp_state);
 
             let menu = Menu::new();
             let item_toggle = MenuItem::new("Open / Hide G-Helper Z13", true, None);
@@ -81,6 +96,7 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
             let item_balanced = MenuItem::new("Mode: Balanced", true, None);
             let item_turbo = MenuItem::new("Mode: Turbo", true, None);
             let item_hz = MenuItem::new("Toggle Refresh Rate (60 / Max Hz)", true, None);
+            let item_builtin_disp = MenuItem::new(init_disp_lbl, init_disp_en, None);
             let item_charge80 = MenuItem::new("Battery Limit: 80%", true, None);
             let item_charge100 = MenuItem::new("Battery Limit: 100% (Once)", true, None);
             let item_wake_tv = MenuItem::new("Wake LG C1 TV", true, None);
@@ -93,6 +109,7 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
             let id_balanced = item_balanced.id().clone();
             let id_turbo = item_turbo.id().clone();
             let id_hz = item_hz.id().clone();
+            let id_builtin_disp = item_builtin_disp.id().clone();
             let id_charge80 = item_charge80.id().clone();
             let id_charge100 = item_charge100.id().clone();
             let id_wake_tv = item_wake_tv.id().clone();
@@ -108,6 +125,7 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
                 &item_turbo,
                 &PredefinedMenuItem::separator(),
                 &item_hz,
+                &item_builtin_disp,
                 &item_charge80,
                 &item_charge100,
                 &item_wake_tv,
@@ -128,10 +146,10 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
             let menu_rx = MenuEvent::receiver();
             let tray_rx = TrayIconEvent::receiver();
             let mut last_counts = (init_total, init_bt, init_usb);
+            let mut last_disp = (init_disp_lbl, init_disp_en);
             let mut last_sync = Instant::now();
 
             while !stop_bg.load(Ordering::Relaxed) {
-                // Pump Win32 messages for the hidden tray icon window & context menu
                 unsafe {
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -165,6 +183,8 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
                         ctrl.set_performance_mode(PerformanceMode::Turbo, true);
                     } else if ev.id == id_hz {
                         ctrl.toggle_refresh_rate();
+                    } else if ev.id == id_builtin_disp {
+                        ctrl.toggle_internal_display();
                     } else if ev.id == id_charge80 {
                         ctrl.set_charge_limit(80);
                     } else if ev.id == id_charge100 {
@@ -196,6 +216,16 @@ pub fn create_tray(ctrl: Arc<Controller>) -> Option<TrayHandles> {
                             "G-Helper Z13".to_string()
                         };
                         let _ = tray.set_tooltip(Some(tip));
+                    }
+
+                    let disp_pair = {
+                        let st = ctrl.builtin_display.lock();
+                        format_builtin_display_menu(&st)
+                    };
+                    if disp_pair != last_disp {
+                        last_disp = disp_pair;
+                        item_builtin_disp.set_text(disp_pair.0);
+                        item_builtin_disp.set_enabled(disp_pair.1);
                     }
                 }
 

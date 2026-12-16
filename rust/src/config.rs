@@ -144,16 +144,18 @@ pub enum SideButtonAction {
     ToggleWindow,
     CyclePerformance,
     ToggleRefreshRate,
+    ToggleBuiltInDisplay,
     ToggleBacklight,
     ToggleTouchscreen,
     None,
 }
 
 impl SideButtonAction {
-    pub const ALL: [SideButtonAction; 6] = [
+    pub const ALL: [SideButtonAction; 7] = [
         SideButtonAction::ToggleWindow,
         SideButtonAction::CyclePerformance,
         SideButtonAction::ToggleRefreshRate,
+        SideButtonAction::ToggleBuiltInDisplay,
         SideButtonAction::ToggleBacklight,
         SideButtonAction::ToggleTouchscreen,
         SideButtonAction::None,
@@ -164,9 +166,33 @@ impl SideButtonAction {
             SideButtonAction::ToggleWindow => "Open / Hide G-Helper",
             SideButtonAction::CyclePerformance => "Cycle Performance Mode",
             SideButtonAction::ToggleRefreshRate => "Toggle Refresh Rate",
+            SideButtonAction::ToggleBuiltInDisplay => "Toggle Built-In Display",
             SideButtonAction::ToggleBacklight => "Cycle Keyboard Backlight",
             SideButtonAction::ToggleTouchscreen => "Toggle Touchscreen",
             SideButtonAction::None => "Disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OsBackdropMode {
+    Clear,
+    Acrylic,
+    Mica,
+}
+
+impl OsBackdropMode {
+    pub const ALL: [OsBackdropMode; 3] = [
+        OsBackdropMode::Clear,
+        OsBackdropMode::Acrylic,
+        OsBackdropMode::Mica,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OsBackdropMode::Clear => "Clear Glass",
+            OsBackdropMode::Acrylic => "Win11 Acrylic",
+            OsBackdropMode::Mica => "Win11 Mica",
         }
     }
 }
@@ -488,6 +514,20 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub start_minimized: bool,
 
+    // Liquid Glass UI Appearance
+    pub glass_backdrop: usize,
+    pub glass_backdrop_opacity: f32,
+    pub glass_backdrop_image: String,
+    pub glass_os_backdrop: OsBackdropMode,
+    pub glass_shell_opacity: f32,
+    pub glass_card_opacity: f32,
+    pub glass_tint: f32,
+    pub glass_liquidity: f32,
+    pub glass_liquid_cards: bool,
+    pub glass_desktop_lens: bool,
+    pub glass_reduce_transparency: bool,
+    pub glass_reduce_motion: bool,
+
     // LG C1 TV Wake (Wake-on-LAN + HDMI-CEC)
     pub tv_wake: TvWakeConfig,
 
@@ -534,6 +574,18 @@ impl Default for AppConfig {
             dark_theme: true,
             always_on_top: false,
             start_minimized: true,
+            glass_backdrop: 0,
+            glass_backdrop_opacity: 0.0,
+            glass_backdrop_image: String::new(),
+            glass_os_backdrop: OsBackdropMode::Clear,
+            glass_shell_opacity: 0.18,
+            glass_card_opacity: 0.52,
+            glass_tint: 0.16,
+            glass_liquidity: 0.78,
+            glass_liquid_cards: true,
+            glass_desktop_lens: true,
+            glass_reduce_transparency: false,
+            glass_reduce_motion: false,
             tv_wake: TvWakeConfig::default(),
             visible_controller_slots: 2,
         }
@@ -588,6 +640,32 @@ impl AppConfig {
                 .or_insert_with(|| ModeProfile::default_for(mode));
         }
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
+        self.glass_backdrop = self.glass_backdrop.min(3);
+        if !self.glass_backdrop_opacity.is_finite() {
+            self.glass_backdrop_opacity = 0.0;
+        } else {
+            self.glass_backdrop_opacity = self.glass_backdrop_opacity.clamp(0.0, 1.0);
+        }
+        if !self.glass_shell_opacity.is_finite() {
+            self.glass_shell_opacity = 0.18;
+        } else {
+            self.glass_shell_opacity = self.glass_shell_opacity.clamp(0.0, 1.0);
+        }
+        if !self.glass_card_opacity.is_finite() {
+            self.glass_card_opacity = 0.52;
+        } else {
+            self.glass_card_opacity = self.glass_card_opacity.clamp(0.10, 1.0);
+        }
+        if !self.glass_tint.is_finite() {
+            self.glass_tint = 0.16;
+        } else {
+            self.glass_tint = self.glass_tint.clamp(0.0, 1.0);
+        }
+        if !self.glass_liquidity.is_finite() {
+            self.glass_liquidity = 0.78;
+        } else {
+            self.glass_liquidity = self.glass_liquidity.clamp(0.0, 1.0);
+        }
     }
 
     pub fn profile(&self, mode: PerformanceMode) -> &ModeProfile {

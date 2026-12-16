@@ -163,7 +163,7 @@ pub fn enumerate_asus_hid(pids: Option<&[u16]>) -> Vec<HidEndpoint> {
             Size: size_of::<HIDD_ATTRIBUTES>() as u32,
             ..Default::default()
         };
-        let attr_ok = unsafe { HidD_GetAttributes(h, &mut attrs) }.as_bool();
+        let attr_ok = unsafe { HidD_GetAttributes(h, &mut attrs) };
 
         let mut endpoint = None;
         if attr_ok && attrs.VendorID == ASUS_VID {
@@ -177,7 +177,7 @@ pub fn enumerate_asus_hid(pids: Option<&[u16]>) -> Vec<HidEndpoint> {
 
             if pid_matches {
                 let mut preparsed = PHIDP_PREPARSED_DATA::default();
-                if unsafe { HidD_GetPreparsedData(h, &mut preparsed) }.as_bool() {
+                if unsafe { HidD_GetPreparsedData(h, &mut preparsed) } {
                     let mut caps = HIDP_CAPS::default();
                     let caps_ok = unsafe { HidP_GetCaps(preparsed, &mut caps) };
                     unsafe {
@@ -243,7 +243,7 @@ fn set_feature_on(ep: &HidEndpoint, data: &[u8]) -> bool {
     let mut buf = vec![0u8; len];
     let copy_n = data.len().min(len);
     buf[..copy_n].copy_from_slice(&data[..copy_n]);
-    let ok = unsafe { HidD_SetFeature(h, buf.as_ptr().cast(), buf.len() as u32) }.as_bool();
+    let ok = unsafe { HidD_SetFeature(h, buf.as_ptr().cast(), buf.len() as u32) };
     unsafe {
         let _ = CloseHandle(h);
     }
@@ -269,7 +269,7 @@ fn write_reports_on(ep: &HidEndpoint, packets: &[Vec<u8>]) -> bool {
             let mut buf = vec![0u8; len];
             let n = pkt.len().min(len);
             buf[..n].copy_from_slice(&pkt[..n]);
-            unsafe { HidD_SetFeature(h, buf.as_ptr().cast(), buf.len() as u32) }.as_bool()
+            unsafe { HidD_SetFeature(h, buf.as_ptr().cast(), buf.len() as u32) }
         };
 
         if !ok && ep.feature_len > 0 {
@@ -278,7 +278,7 @@ fn write_reports_on(ep: &HidEndpoint, packets: &[Vec<u8>]) -> bool {
             let n = pkt.len().min(len);
             buf[..n].copy_from_slice(&pkt[..n]);
             any_ok |=
-                unsafe { HidD_SetFeature(h, buf.as_ptr().cast(), buf.len() as u32) }.as_bool();
+                unsafe { HidD_SetFeature(h, buf.as_ptr().cast(), buf.len() as u32) };
         } else {
             any_ok |= ok;
         }

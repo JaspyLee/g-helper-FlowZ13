@@ -92,7 +92,7 @@ fn get_active_scheme() -> Option<GUID> {
     }
     let guid = unsafe { *ptr };
     unsafe {
-        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(ptr.cast()));
+        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(ptr.cast())));
     }
     Some(guid)
 }
