@@ -858,6 +858,7 @@ impl GHelperApp {
                                             Err(e) => self.aura_feedback = e,
                                         }
                                     } else {
+                                        self.ctrl.aura.close_session();
                                         self.aura_feedback.clear();
                                         ui.ctx.toast(
                                             Some(Icon::Palette),
@@ -924,9 +925,16 @@ impl GHelperApp {
                             c.aura_brightness_pct = cfg.aura_brightness_pct;
                             let _ = c.save();
                         }
-                        match self.ctrl.apply_aura() {
-                            Ok(()) => self.aura_feedback.clear(),
-                            Err(e) => self.aura_feedback = e,
+                        if cfg.aura_mode == AuraMode::Off
+                            || cfg.aura_mode == AuraMode::Static
+                            || cfg.aura_brightness_pct == 0
+                        {
+                            match self.ctrl.apply_aura() {
+                                Ok(()) => self.aura_feedback.clear(),
+                                Err(e) => self.aura_feedback = e,
+                            }
+                        } else {
+                            self.aura_feedback.clear();
                         }
                     }
 

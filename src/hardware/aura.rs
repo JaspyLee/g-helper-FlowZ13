@@ -2,6 +2,7 @@
 //! Uses the ASUS Aura USB `0xEC` 65-byte HID output report protocol (no Armoury Crate / LightingService needed).
 
 use crate::config::{AuraMode, AuraSpeed};
+use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -27,6 +28,26 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 
 pub const ASUS_VID: u16 = 0x0B05;
 pub const PID_AURA_MB: u16 = 0x19AF;
+pub const AURA_DIRECT_LEDS_PER_CH: usize = 40;
+
+struct AuraSession {
+    handle: HANDLE,
+    direct_active: bool,
+}
+
+unsafe impl Send for AuraSession {}
+
+impl AuraSession {
+    fn close(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = INVALID_HANDLE_VALUE;
+        }
+        self.direct_active = false;
+    }
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -269,6 +290,7 @@ pub struct AuraControl {
     endpoint: Option<HidEndpoint>,
     pub fw_version: String,
     pub argb_channels: u8,
+    session: Mutex<Option<AuraSession>>,
 }
 
 impl AuraControl {
@@ -328,11 +350,67 @@ impl AuraControl {
             endpoint,
             fw_version,
             argb_channels,
+            session: Mutex::new(None),
         }
     }
 
     pub fn is_connected(&self) -> bool {
         self.endpoint.is_some()
+    }
+
+    pub fn close_session(&self) {
+        if let Some(mut sess) = self.session.lock().take() {
+            sess.close();
+        }
+    }
+
+    fn write_packets(h: HANDLE, output_len: u16, packets: &[[u8; 65]], delay_ms: u64) -> Result<(), String> {
+        let mut written = 0u32;
+        for pkt in packets {
+            let len = output_len.min(pkt.len() as u16) as u32;
+            let ok = unsafe { WriteFile(h, Some(&pkt[..len as usize]), Some(&mut written), None) };
+            if ok.is_err() {
+                return Err("HID WriteFile to Aura 0B05:19AF failed".into());
+            }
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send_direct_frame(&self, leds: &[[u8; 3]]) -> Result<(), String> {
+        let Some(ref ep) = self.endpoint else {
+            return Err("Aura USB HID (0B05:19AF) not connected".into());
+        };
+        let mut guard = self.session.lock();
+        if guard.is_none() {
+            let h = open_hid(&ep.path, true).ok_or_else(|| {
+                "Could not open Aura USB HID (close LightingService/Armoury Crate or run Admin)"
+                    .to_string()
+            })?;
+            *guard = Some(AuraSession {
+                handle: h,
+                direct_active: false,
+            });
+        }
+        let sess = guard.as_mut().unwrap();
+        if !sess.direct_active {
+            let init_pkts = build_aura_direct_init_packets(self.argb_channels);
+            if let Err(e) = Self::write_packets(sess.handle, ep.output_len, &init_pkts, 1) {
+                sess.close();
+                *guard = None;
+                return Err(e);
+            }
+            sess.direct_active = true;
+        }
+        let frame_pkts = build_aura_direct_frame_packets(self.argb_channels, leds);
+        if let Err(e) = Self::write_packets(sess.handle, ep.output_len, &frame_pkts, 0) {
+            sess.close();
+            *guard = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn apply(
@@ -345,25 +423,34 @@ impl AuraControl {
         let Some(ref ep) = self.endpoint else {
             return Err("Aura USB HID (0B05:19AF) not connected".into());
         };
-        let h = open_hid(&ep.path, true)
-            .ok_or_else(|| "Could not open Aura USB HID (close LightingService/Armoury Crate or run Admin)".to_string())?;
 
-        let packets = build_aura_ec_packets(mode, speed, color, brightness_pct, self.argb_channels);
-        let mut written = 0u32;
-        for pkt in &packets {
-            let len = ep.output_len.min(pkt.len() as u16) as u32;
-            let ok = unsafe { WriteFile(h, Some(&pkt[..len as usize]), Some(&mut written), None) };
-            if ok.is_err() {
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-                return Err("HID WriteFile to Aura 0B05:19AF failed".into());
+        if mode == AuraMode::Off || brightness_pct == 0 {
+            let zeros = vec![[0u8; 3]; AURA_DIRECT_LEDS_PER_CH];
+            let _ = self.send_direct_frame(&zeros);
+            self.close_session();
+
+            let h = open_hid(&ep.path, true).ok_or_else(|| {
+                "Could not open Aura USB HID (close LightingService/Armoury Crate or run Admin)"
+                    .to_string()
+            })?;
+            let packets = build_aura_ec_packets(AuraMode::Off, speed, color, 0, self.argb_channels);
+            let res = Self::write_packets(h, ep.output_len, &packets, 2);
+            unsafe {
+                let _ = CloseHandle(h);
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            res?;
+        } else {
+            let leds = render_aura_frame(
+                mode,
+                speed,
+                color,
+                brightness_pct,
+                0.0,
+                AURA_DIRECT_LEDS_PER_CH,
+            );
+            self.send_direct_frame(&leds)?;
         }
-        unsafe {
-            let _ = CloseHandle(h);
-        }
+
         crate::log_info!(
             "Aura 0B05:19AF -> {} ({}%) RGB({},{},{}) ch=0..={}",
             mode.label(),
@@ -374,6 +461,12 @@ impl AuraControl {
             self.argb_channels
         );
         Ok(())
+    }
+}
+
+impl Drop for AuraControl {
+    fn drop(&mut self) {
+        self.close_session();
     }
 }
 
@@ -461,6 +554,156 @@ pub fn build_aura_ec_packets(
     out
 }
 
+/// Switches all Aura channels (`0..=argb_channels`) into ASUS Direct Mode (`0xEC 0x35 ch 00 00 0xFF`).
+pub fn build_aura_direct_init_packets(argb_channels: u8) -> Vec<[u8; 65]> {
+    let ch_max = argb_channels.clamp(1, 4);
+    let mut out = Vec::with_capacity(ch_max as usize + 1);
+    for ch in 0..=ch_max {
+        let mut pkt = [0u8; 65];
+        pkt[0] = 0xEC;
+        pkt[1] = 0x35;
+        pkt[2] = ch;
+        pkt[5] = 0xFF; // Direct mode
+        out.push(pkt);
+    }
+    out
+}
+
+/// Encodes per-LED `[R, G, B]` frames into ASUS Aura Direct Mode `0xEC 0x40` HID packets
+/// (max 20 LEDs per packet, setting bit `0x80` on the final packet of each channel) plus
+/// a fixed/mainboard direct packet (`direct_ch = 0x04`).
+pub fn build_aura_direct_frame_packets(argb_channels: u8, leds: &[[u8; 3]]) -> Vec<[u8; 65]> {
+    let ch_count = argb_channels.clamp(1, 4);
+    let chunks_per_ch = leds.len().max(1).div_ceil(20);
+    let mut out = Vec::with_capacity((ch_count as usize) * chunks_per_ch + 1);
+
+    for direct_ch in 0..ch_count {
+        if leds.is_empty() {
+            let mut pkt = [0u8; 65];
+            pkt[0] = 0xEC;
+            pkt[1] = 0x40;
+            pkt[2] = direct_ch | 0x80;
+            pkt[3] = 0;
+            pkt[4] = 0;
+            out.push(pkt);
+            continue;
+        }
+        let total_chunks = leds.chunks(20).len();
+        for (chunk_idx, chunk) in leds.chunks(20).enumerate() {
+            let start_led = chunk_idx * 20;
+            let is_last = chunk_idx + 1 == total_chunks;
+            let mut pkt = [0u8; 65];
+            pkt[0] = 0xEC;
+            pkt[1] = 0x40;
+            pkt[2] = direct_ch | if is_last { 0x80 } else { 0x00 };
+            pkt[3] = start_led as u8;
+            pkt[4] = chunk.len() as u8;
+            for (i, &rgb) in chunk.iter().enumerate() {
+                let off = 5 + i * 3;
+                pkt[off] = rgb[0];
+                pkt[off + 1] = rgb[1];
+                pkt[off + 2] = rgb[2];
+            }
+            out.push(pkt);
+        }
+    }
+
+    // Fixed / onboard 12V RGB direct channel (0x04) with apply flag (0x84)
+    let fixed_count = leds.len().min(16);
+    let mut p_fixed = [0u8; 65];
+    p_fixed[0] = 0xEC;
+    p_fixed[1] = 0x40;
+    p_fixed[2] = 0x04 | 0x80;
+    p_fixed[3] = 0;
+    p_fixed[4] = fixed_count as u8;
+    for (i, &rgb) in leds.iter().take(fixed_count).enumerate() {
+        let off = 5 + i * 3;
+        p_fixed[off] = rgb[0];
+        p_fixed[off + 1] = rgb[1];
+        p_fixed[off + 2] = rgb[2];
+    }
+    out.push(p_fixed);
+
+    out
+}
+
+fn hsv_to_rgb_u8(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32;
+    let f = h - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    let (r, g, b) = match i.rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+/// Renders a brightness-scaled `[R, G, B]` LED frame for software-driven Aura Direct Mode.
+pub fn render_aura_frame(
+    mode: AuraMode,
+    speed: AuraSpeed,
+    color: [u8; 3],
+    brightness_pct: u8,
+    t_secs: f32,
+    led_count: usize,
+) -> Vec<[u8; 3]> {
+    if mode == AuraMode::Off || brightness_pct == 0 {
+        return vec![[0, 0, 0]; led_count];
+    }
+    let bright = (brightness_pct.min(100) as f32 / 100.0).powf(1.35);
+    let spd = match speed {
+        AuraSpeed::Slow => 0.45,
+        AuraSpeed::Normal => 1.0,
+        AuraSpeed::Fast => 2.1,
+    };
+    let scale_color = |k: f32| -> [u8; 3] {
+        let m = (k * bright).clamp(0.0, 1.0);
+        [
+            ((color[0] as f32) * m).round() as u8,
+            ((color[1] as f32) * m).round() as u8,
+            ((color[2] as f32) * m).round() as u8,
+        ]
+    };
+
+    match mode {
+        AuraMode::Off => vec![[0, 0, 0]; led_count],
+        AuraMode::Static => vec![scale_color(1.0); led_count],
+        AuraMode::Breathe => {
+            let k = 0.06 + 0.94 * (0.5 - 0.5 * (t_secs * spd * 1.4).cos());
+            vec![scale_color(k); led_count]
+        }
+        AuraMode::Strobe => {
+            let c = if (t_secs * spd * 3.5).fract() < 0.35 {
+                scale_color(1.0)
+            } else {
+                [0, 0, 0]
+            };
+            vec![c; led_count]
+        }
+        AuraMode::ColorCycle => {
+            let hue = (t_secs * spd * 0.14).rem_euclid(1.0);
+            vec![hsv_to_rgb_u8(hue, 1.0, bright); led_count]
+        }
+        AuraMode::Rainbow => (0..led_count)
+            .map(|i| {
+                let hue = (i as f32 / 16.0 - t_secs * spd * 0.45).rem_euclid(1.0);
+                hsv_to_rgb_u8(hue, 1.0, bright)
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +743,62 @@ mod tests {
             }
             assert_eq!(&pkts[4][5..11], &[0, 0, 0, 0, 0, 0]);
         }
+    }
+
+    #[test]
+    fn aura_direct_packets_encode_init_and_20led_chunks() {
+        let init = build_aura_direct_init_packets(3);
+        assert_eq!(init.len(), 4);
+        for (ch, pkt) in init.iter().enumerate() {
+            assert_eq!(pkt[0], 0xEC);
+            assert_eq!(pkt[1], 0x35);
+            assert_eq!(pkt[2], ch as u8);
+            assert_eq!(pkt[5], 0xFF);
+        }
+
+        let leds: Vec<[u8; 3]> = (0..40).map(|i| [i as u8, 128, 255]).collect();
+        let pkts = build_aura_direct_frame_packets(3, &leds);
+        // 3 ARGB channels * 2 chunks (20 LEDs each) + 1 fixed/mainboard packet = 7
+        assert_eq!(pkts.len(), 7);
+        assert_eq!(pkts[0][0], 0xEC);
+        assert_eq!(pkts[0][1], 0x40);
+        assert_eq!(pkts[0][2], 0x00); // ch 0, first chunk (no 0x80)
+        assert_eq!(pkts[0][3], 0);
+        assert_eq!(pkts[0][4], 20);
+        assert_eq!(pkts[1][2], 0x80); // ch 0, last chunk (0x80 apply flag)
+        assert_eq!(pkts[1][3], 20);
+        assert_eq!(pkts[1][4], 20);
+        assert_eq!(pkts[5][2], 0x82); // ch 2, last chunk
+        assert_eq!(pkts[6][2], 0x84); // fixed/mainboard channel 4 with 0x80
+        assert_eq!(pkts[6][4], 16);
+    }
+
+    #[test]
+    fn aura_render_frame_respects_brightness_across_all_modes() {
+        for mode in AuraMode::ALL {
+            let off = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 0, 1.0, 16);
+            assert!(off.iter().all(|&p| p == [0, 0, 0]));
+        }
+
+        for mode in [
+            AuraMode::Static,
+            AuraMode::Breathe,
+            AuraMode::ColorCycle,
+            AuraMode::Rainbow,
+            AuraMode::Strobe,
+        ] {
+            let t = if mode == AuraMode::Strobe { 0.05 } else { 0.75 };
+            let dim = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 50, t, 16);
+            let full = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 100, t, 16);
+            let peak_dim = dim.iter().flatten().copied().max().unwrap_or(0);
+            let peak_full = full.iter().flatten().copied().max().unwrap_or(0);
+            assert!(
+                peak_dim < peak_full,
+                "{mode:?}: 50% ({peak_dim}) should be strictly dimmer than 100% ({peak_full})"
+            );
+        }
+
+        let rb = render_aura_frame(AuraMode::Rainbow, AuraSpeed::Normal, [255, 255, 255], 100, 0.5, 16);
+        assert_ne!(rb[0], rb[8], "Rainbow mode should vary hue across LEDs");
     }
 }

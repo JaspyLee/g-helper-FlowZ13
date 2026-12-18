@@ -1,5 +1,5 @@
-use crate::config::{AppConfig, FanCurve, MatrixMode, OsBackdropMode, PerformanceMode};
-use crate::hardware::aura::AuraControl;
+use crate::config::{AppConfig, AuraMode, FanCurve, MatrixMode, OsBackdropMode, PerformanceMode};
+use crate::hardware::aura::{render_aura_frame, AuraControl, AURA_DIRECT_LEDS_PER_CH};
 use crate::hardware::controllers::{self, ControllerKind, ControllerRoster};
 use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::gpu::GpuControl;
@@ -445,6 +445,63 @@ impl Controller {
                 }
             })
             .ok();
+
+        // 5. Aura Direct Mode Animator (20 FPS software effects + true per-LED brightness)
+        let ctrl_aura = Arc::clone(self);
+        let stop_aura = Arc::clone(&self.stop);
+        std::thread::Builder::new()
+            .name("aura-worker".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let mut last_static: Option<(AuraMode, [u8; 3], u8)> = None;
+
+                while !stop_aura.load(Ordering::Relaxed) {
+                    let (wdl, mode, speed, color, brightness) = {
+                        let c = ctrl_aura.config.lock();
+                        (
+                            c.windows_dynamic_lighting,
+                            c.aura_mode,
+                            c.aura_speed,
+                            c.aura_color,
+                            c.aura_brightness_pct,
+                        )
+                    };
+
+                    if !ctrl_aura.aura.is_connected() || wdl {
+                        ctrl_aura.aura.close_session();
+                        last_static = None;
+                        std::thread::sleep(Duration::from_millis(250));
+                    } else if mode == AuraMode::Off || brightness == 0 {
+                        if last_static != Some((AuraMode::Off, [0; 3], 0)) {
+                            let _ = ctrl_aura.aura.apply(AuraMode::Off, speed, color, 0);
+                            last_static = Some((AuraMode::Off, [0; 3], 0));
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    } else if mode == AuraMode::Static {
+                        if last_static != Some((AuraMode::Static, color, brightness)) {
+                            let _ = ctrl_aura.aura.apply(AuraMode::Static, speed, color, brightness);
+                            last_static = Some((AuraMode::Static, color, brightness));
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    } else {
+                        last_static = None;
+                        let leds = render_aura_frame(
+                            mode,
+                            speed,
+                            color,
+                            brightness,
+                            start.elapsed().as_secs_f32(),
+                            AURA_DIRECT_LEDS_PER_CH,
+                        );
+                        if ctrl_aura.aura.send_direct_frame(&leds).is_ok() {
+                            std::thread::sleep(Duration::from_millis(45));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                }
+            })
+            .ok();
     }
 
     fn handle_tv_trigger(self: &Arc<Self>, trigger: TvWakeTrigger) {
@@ -757,6 +814,7 @@ impl Controller {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.aura.close_session();
         let _ = self.config.lock().save();
     }
 
