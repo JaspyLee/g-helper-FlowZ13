@@ -992,13 +992,13 @@ impl TextCanvas {
         }
     }
 
-    fn measure_5x7(text: &str) -> f32 {
+    fn measure_5x7(text: &str, spacing: f32) -> f32 {
         let mut w = 0.0f32;
         let mut first = true;
         for ch in text.chars() {
             let (gw, _) = glyph_5x7(ch);
             if !first {
-                w += 1.0;
+                w += spacing;
             }
             w += gw as f32;
             first = false;
@@ -1006,7 +1006,15 @@ impl TextCanvas {
         w
     }
 
-    fn draw_text_5x7_scaled(&mut self, text: &str, x0: f32, y0: f32, scale: f32, rgb: [f32; 3]) {
+    fn draw_text_5x7_scaled(
+        &mut self,
+        text: &str,
+        x0: f32,
+        y0: f32,
+        scale: f32,
+        spacing: f32,
+        rgb: [f32; 3],
+    ) {
         let mut x = x0;
         for ch in text.chars() {
             let (gw, rows) = glyph_5x7(ch);
@@ -1019,17 +1027,17 @@ impl TextCanvas {
                     }
                 }
             }
-            x += (gw as f32 + 1.0) * scale;
+            x += (gw as f32 + spacing) * scale;
         }
     }
 
-    fn measure_4x5(text: &str) -> f32 {
+    fn measure_3x5(text: &str, spacing: f32) -> f32 {
         let mut w = 0.0f32;
         let mut first = true;
         for ch in text.chars() {
-            let (gw, _) = glyph_4x5(ch);
+            let (gw, _) = glyph_3x5(ch);
             if !first {
-                w += 1.0;
+                w += spacing;
             }
             w += gw as f32;
             first = false;
@@ -1037,10 +1045,18 @@ impl TextCanvas {
         w
     }
 
-    fn draw_text_4x5_scaled(&mut self, text: &str, x0: f32, y0: f32, scale: f32, rgb: [f32; 3]) {
+    fn draw_text_3x5_scaled(
+        &mut self,
+        text: &str,
+        x0: f32,
+        y0: f32,
+        scale: f32,
+        spacing: f32,
+        rgb: [f32; 3],
+    ) {
         let mut x = x0;
         for ch in text.chars() {
-            let (gw, rows) = glyph_4x5(ch);
+            let (gw, rows) = glyph_3x5(ch);
             for (ry, &bits) in rows.iter().enumerate() {
                 for rx in 0..gw {
                     if (bits >> (gw - 1 - rx)) & 1 == 1 {
@@ -1050,14 +1066,12 @@ impl TextCanvas {
                     }
                 }
             }
-            x += (gw as f32 + 1.0) * scale;
+            x += (gw as f32 + spacing) * scale;
         }
     }
 
-    fn sample_crisp(&self, ux: f32, uy: f32) -> [f32; 3] {
+    fn sample_bilinear(&self, fx: f32, fy: f32) -> [f32; 3] {
         let max_c = (TEXT_CANVAS_SIZE - 1) as f32;
-        let fx = (ux * 0.5 + 0.5) * max_c;
-        let fy = (uy * 0.5 + 0.5) * max_c;
         if fx < -0.5 || fy < -0.5 || fx > (max_c + 0.5) || fy > (max_c + 0.5) {
             return [0.0, 0.0, 0.0];
         }
@@ -1074,12 +1088,45 @@ impl TextCanvas {
             let b = self.px[y1][x0][ch] * (1.0 - tx) + self.px[y1][x1][ch] * tx;
             out[ch] = a * (1.0 - ty) + b * ty;
         }
+        out
+    }
 
-        // Smoothstep contrast shaping keeps rotated pixel strokes bold & readable
+    fn sample_crisp(&self, ux: f32, uy: f32) -> [f32; 3] {
+        let max_c = (TEXT_CANVAS_SIZE - 1) as f32;
+        let fx = (ux * 0.5 + 0.5) * max_c;
+        let fy = (uy * 0.5 + 0.5) * max_c;
+        if fx < -1.5 || fy < -1.5 || fx > (max_c + 1.5) || fy > (max_c + 1.5) {
+            return [0.0, 0.0, 0.0];
+        }
+
+        // 3x3 weighted supersampling preserves rotated 1-LED strokes while keeping holes open
+        const TAPS: [(f32, f32, f32); 9] = [
+            (0.0, 0.0, 2.0),
+            (-1.25, 0.0, 1.0),
+            (1.25, 0.0, 1.0),
+            (0.0, -1.25, 1.0),
+            (0.0, 1.25, 1.0),
+            (-1.1, -1.1, 0.5),
+            (1.1, -1.1, 0.5),
+            (-1.1, 1.1, 0.5),
+            (1.1, 1.1, 0.5),
+        ];
+        let mut out = [0.0f32; 3];
+        for &(dx, dy, w) in &TAPS {
+            let s = self.sample_bilinear(fx + dx, fy + dy);
+            out[0] += s[0] * w;
+            out[1] += s[1] * w;
+            out[2] += s[2] * w;
+        }
+        out[0] /= 8.0;
+        out[1] /= 8.0;
+        out[2] /= 8.0;
+
+        // High-contrast shaping for dark fabric mesh: unbroken bright strokes, pure black gaps
         let luma = out[0].max(out[1]).max(out[2]);
         if luma > 1e-4 {
-            let edge0 = 0.16f32;
-            let edge1 = 0.68f32;
+            let edge0 = 0.26f32;
+            let edge1 = 0.62f32;
             let s = ((luma - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
             let shaped = s * s * (3.0 - 2.0 * s);
             let gain = shaped / luma;
@@ -1091,75 +1138,94 @@ impl TextCanvas {
     }
 }
 
-/// Chunky, bold 5×7 proportional arcade pixel font (double-thick strokes).
+/// Crisp open-counter single-stroke 5×7 proportional dot-matrix font.
+/// Wide interior holes prevent `0/6/8/9/A/B/D/O/P/Q/R` from filling shut behind the mesh.
 fn glyph_5x7(ch: char) -> (u8, [u8; 7]) {
     match ch.to_ascii_uppercase() {
-        '0' => (5, [0b01110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110]),
-        '1' => (4, [0b0110, 0b1110, 0b0110, 0b0110, 0b0110, 0b0110, 0b1111]),
-        '2' => (5, [0b01110, 0b11011, 0b00011, 0b00110, 0b01100, 0b11000, 0b11111]),
-        '3' => (5, [0b11110, 0b00011, 0b00011, 0b01110, 0b00011, 0b00011, 0b11110]),
-        '4' => (5, [0b11011, 0b11011, 0b11011, 0b11111, 0b00011, 0b00011, 0b00011]),
-        '5' => (5, [0b11111, 0b11000, 0b11110, 0b00011, 0b00011, 0b11011, 0b01110]),
-        '6' => (5, [0b01110, 0b11000, 0b11000, 0b11110, 0b11011, 0b11011, 0b01110]),
-        '7' => (5, [0b11111, 0b00011, 0b00110, 0b00110, 0b01100, 0b01100, 0b01100]),
-        '8' => (5, [0b01110, 0b11011, 0b11011, 0b01110, 0b11011, 0b11011, 0b01110]),
-        '9' => (5, [0b01110, 0b11011, 0b11011, 0b01111, 0b00011, 0b00011, 0b01110]),
-        'A' => (5, [0b01110, 0b11011, 0b11011, 0b11111, 0b11011, 0b11011, 0b11011]),
-        'B' => (5, [0b11110, 0b11011, 0b11011, 0b11110, 0b11011, 0b11011, 0b11110]),
-        'C' => (5, [0b01111, 0b11000, 0b11000, 0b11000, 0b11000, 0b11000, 0b01111]),
-        'D' => (5, [0b11110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b11110]),
-        'E' => (5, [0b11111, 0b11000, 0b11000, 0b11110, 0b11000, 0b11000, 0b11111]),
-        'F' => (5, [0b11111, 0b11000, 0b11000, 0b11110, 0b11000, 0b11000, 0b11000]),
-        'G' => (5, [0b01111, 0b11000, 0b11000, 0b11011, 0b11011, 0b11011, 0b01111]),
-        'H' => (5, [0b11011, 0b11011, 0b11011, 0b11111, 0b11011, 0b11011, 0b11011]),
-        'I' => (4, [0b1111, 0b0110, 0b0110, 0b0110, 0b0110, 0b0110, 0b1111]),
-        'J' => (5, [0b00111, 0b00011, 0b00011, 0b00011, 0b11011, 0b11011, 0b01110]),
-        'K' => (5, [0b11011, 0b11011, 0b11110, 0b11100, 0b11110, 0b11011, 0b11011]),
-        'L' => (5, [0b11000, 0b11000, 0b11000, 0b11000, 0b11000, 0b11000, 0b11111]),
-        'M' => (5, [0b11011, 0b11111, 0b11111, 0b11111, 0b11011, 0b11011, 0b11011]),
-        'N' => (5, [0b11011, 0b11111, 0b11111, 0b11111, 0b11011, 0b11011, 0b11011]),
-        'O' => (5, [0b01110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110]),
-        'P' => (5, [0b11110, 0b11011, 0b11011, 0b11110, 0b11000, 0b11000, 0b11000]),
-        'Q' => (5, [0b01110, 0b11011, 0b11011, 0b11011, 0b11111, 0b01110, 0b00011]),
-        'R' => (5, [0b11110, 0b11011, 0b11011, 0b11110, 0b11100, 0b11011, 0b11011]),
-        'S' => (5, [0b01111, 0b11000, 0b11000, 0b01110, 0b00011, 0b00011, 0b11110]),
-        'T' => (5, [0b11111, 0b11111, 0b01110, 0b01110, 0b01110, 0b01110, 0b01110]),
-        'U' => (5, [0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110]),
-        'V' => (5, [0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110, 0b00100]),
-        'W' => (5, [0b11011, 0b11011, 0b11011, 0b11111, 0b11111, 0b11111, 0b11011]),
-        'X' => (5, [0b11011, 0b11011, 0b01110, 0b01110, 0b01110, 0b11011, 0b11011]),
-        'Y' => (5, [0b11011, 0b11011, 0b11011, 0b01110, 0b01110, 0b01110, 0b01110]),
-        'Z' => (5, [0b11111, 0b00011, 0b00110, 0b01100, 0b11000, 0b11000, 0b11111]),
+        '0' => (5, [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110]),
+        '1' => (3, [0b010, 0b110, 0b010, 0b010, 0b010, 0b010, 0b111]),
+        '2' => (5, [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111]),
+        '3' => (5, [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110]),
+        '4' => (5, [0b10001, 0b10001, 0b10001, 0b11111, 0b00001, 0b00001, 0b00001]),
+        '5' => (5, [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]),
+        '6' => (5, [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110]),
+        '7' => (5, [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]),
+        '8' => (5, [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]),
+        '9' => (5, [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110]),
+        'A' => (5, [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]),
+        'B' => (5, [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110]),
+        'C' => (5, [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111]),
+        'D' => (5, [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110]),
+        'E' => (5, [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111]),
+        'F' => (5, [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000]),
+        'G' => (5, [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01110]),
+        'H' => (5, [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]),
+        'I' => (3, [0b111, 0b010, 0b010, 0b010, 0b010, 0b010, 0b111]),
+        'J' => (5, [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100]),
+        'K' => (5, [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001]),
+        'L' => (5, [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111]),
+        'M' => (5, [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001]),
+        'N' => (5, [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001]),
+        'O' => (5, [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]),
+        'P' => (5, [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000]),
+        'Q' => (5, [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101]),
+        'R' => (5, [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001]),
+        'S' => (5, [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110]),
+        'T' => (5, [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100]),
+        'U' => (5, [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]),
+        'V' => (5, [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100]),
+        'W' => (5, [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001]),
+        'X' => (5, [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001]),
+        'Y' => (5, [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100]),
+        'Z' => (5, [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111]),
         '°' => (3, [0b111, 0b101, 0b111, 0b000, 0b000, 0b000, 0b000]),
-        '%' => (5, [0b11001, 0b11011, 0b00110, 0b01100, 0b11011, 0b10011, 0b00000]),
+        '%' => (5, [0b11001, 0b11010, 0b00100, 0b00100, 0b01011, 0b10011, 0b00000]),
         ':' => (2, [0b00, 0b11, 0b11, 0b00, 0b11, 0b11, 0b00]),
         '.' => (2, [0b00, 0b00, 0b00, 0b00, 0b00, 0b11, 0b11]),
         ',' => (2, [0b00, 0b00, 0b00, 0b00, 0b11, 0b01, 0b10]),
-        '-' => (4, [0b0000, 0b0000, 0b0000, 0b1111, 0b1111, 0b0000, 0b0000]),
-        '+' => (4, [0b0000, 0b0110, 0b0110, 0b1111, 0b0110, 0b0110, 0b0000]),
-        '/' => (5, [0b00011, 0b00011, 0b00110, 0b01100, 0b11000, 0b11000, 0b00000]),
+        '-' => (4, [0b0000, 0b0000, 0b0000, 0b1111, 0b0000, 0b0000, 0b0000]),
+        '+' => (3, [0b000, 0b010, 0b010, 0b111, 0b010, 0b010, 0b000]),
+        '/' => (5, [0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0b00000]),
         '!' => (2, [0b11, 0b11, 0b11, 0b11, 0b00, 0b11, 0b11]),
-        '?' => (5, [0b01110, 0b11011, 0b00011, 0b00110, 0b00110, 0b00000, 0b00110]),
+        '?' => (5, [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100]),
         '_' => (4, [0b0000, 0b0000, 0b0000, 0b0000, 0b0000, 0b0000, 0b1111]),
         '#' => (5, [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000]),
-        '(' => (3, [0b011, 0b110, 0b110, 0b110, 0b110, 0b110, 0b011]),
-        ')' => (3, [0b110, 0b011, 0b011, 0b011, 0b011, 0b011, 0b110]),
+        '(' => (3, [0b011, 0b100, 0b100, 0b100, 0b100, 0b100, 0b011]),
+        ')' => (3, [0b110, 0b001, 0b001, 0b001, 0b001, 0b001, 0b110]),
         ' ' => (3, [0; 7]),
         _ => (3, [0; 7]),
     }
 }
 
-/// Bold 4×5 micro font for compact telemetry labels (`CPU`, `GPU`, `PPT`, `TIME`).
-fn glyph_4x5(ch: char) -> (u8, [u8; 5]) {
+/// Crisp single-stroke 3×5 / 4×5 micro-font for compact Telemetry, stacked Clock, and GTA VI HUD.
+fn glyph_3x5(ch: char) -> (u8, [u8; 5]) {
     match ch.to_ascii_uppercase() {
-        'C' => (4, [0b0111, 0b1100, 0b1100, 0b1100, 0b0111]),
-        'E' => (4, [0b1111, 0b1100, 0b1110, 0b1100, 0b1111]),
-        'G' => (4, [0b0111, 0b1100, 0b1101, 0b1101, 0b0111]),
+        '0' => (3, [0b111, 0b101, 0b101, 0b101, 0b111]),
+        '1' => (3, [0b010, 0b110, 0b010, 0b010, 0b111]),
+        '2' => (3, [0b111, 0b001, 0b111, 0b100, 0b111]),
+        '3' => (3, [0b111, 0b001, 0b111, 0b001, 0b111]),
+        '4' => (3, [0b101, 0b101, 0b111, 0b001, 0b001]),
+        '5' => (3, [0b111, 0b100, 0b111, 0b001, 0b111]),
+        '6' => (3, [0b111, 0b100, 0b111, 0b101, 0b111]),
+        '7' => (3, [0b111, 0b001, 0b001, 0b010, 0b010]),
+        '8' => (3, [0b111, 0b101, 0b111, 0b101, 0b111]),
+        '9' => (3, [0b111, 0b101, 0b111, 0b001, 0b111]),
+        'C' => (3, [0b111, 0b100, 0b100, 0b100, 0b111]),
+        'D' => (4, [0b1110, 0b1001, 0b1001, 0b1001, 0b1110]),
+        'E' => (3, [0b111, 0b100, 0b110, 0b100, 0b111]),
+        'G' => (4, [0b0111, 0b1000, 0b1011, 0b1001, 0b0111]),
         'I' => (3, [0b111, 0b010, 0b010, 0b010, 0b111]),
-        'M' => (5, [0b11011, 0b11111, 0b11011, 0b11011, 0b11011]),
-        'P' => (4, [0b1110, 0b1101, 0b1110, 0b1100, 0b1100]),
-        'T' => (4, [0b1111, 0b0110, 0b0110, 0b0110, 0b0110]),
-        'U' => (4, [0b1101, 0b1101, 0b1101, 0b1101, 0b0111]),
+        'L' => (3, [0b100, 0b100, 0b100, 0b100, 0b111]),
+        'M' => (5, [0b10001, 0b11011, 0b10101, 0b10001, 0b10001]),
+        'P' => (3, [0b111, 0b101, 0b111, 0b100, 0b100]),
+        'R' => (4, [0b1110, 0b1001, 0b1110, 0b1010, 0b1001]),
+        'T' => (3, [0b111, 0b010, 0b010, 0b010, 0b010]),
+        'U' => (3, [0b101, 0b101, 0b101, 0b101, 0b111]),
+        'W' => (5, [0b10001, 0b10001, 0b10101, 0b11011, 0b10001]),
+        '°' => (2, [0b11, 0b11, 0b00, 0b00, 0b00]),
+        '-' => (3, [0b000, 0b000, 0b111, 0b000, 0b000]),
+        ':' => (1, [0b0, 0b1, 0b0, 0b1, 0b0]),
+        ' ' => (2, [0; 5]),
         _ => {
             let (w, r7) = glyph_5x7(ch);
             (w, [r7[0], r7[1], r7[3], r7[5], r7[6]])
@@ -1441,6 +1507,27 @@ impl MatrixRenderer {
             other => other,
         };
 
+        if src == MatrixTelemetrySource::Clock {
+            let now = Local::now();
+            let hh = now.format("%H").to_string();
+            let mm = now.format("%M").to_string();
+            let clk_scale = 4.5f32;
+            let clk_spacing = 1.4f32;
+            let hh_w = TextCanvas::measure_3x5(&hh, clk_spacing) * clk_scale;
+            let mm_w = TextCanvas::measure_3x5(&mm, clk_spacing) * clk_scale;
+            let mm_col = [
+                (s_col[0] * 0.55 + 0.45).min(1.0),
+                (s_col[1] * 0.55 + 0.45).min(1.0),
+                (s_col[2] * 0.55 + 0.45).min(1.0),
+            ];
+            cv.draw_text_3x5_scaled(&hh, (64.0 - hh_w) * 0.5, 6.5, clk_scale, clk_spacing, [1.0, 1.0, 1.0]);
+            cv.draw_text_3x5_scaled(&mm, (64.0 - mm_w) * 0.5, 35.0, clk_scale, clk_spacing, mm_col);
+            if ((t * 2.0) as i32) % 2 == 0 {
+                cv.fill_rect(51.0, 29.0, 54.5, 32.5, mm_col);
+            }
+            return cv;
+        }
+
         let (top_lbl, val_txt, val_col) = match src {
             MatrixTelemetrySource::CpuTemp => (
                 "CPU".to_string(),
@@ -1457,7 +1544,7 @@ impl MatrixRenderer {
                     .and_then(|g| g.temp_c)
                     .map(|v| format!("{:.0}°", v))
                     .unwrap_or_else(|| "--°".into()),
-                [0.2, 0.9, 0.55],
+                [0.2, 0.95, 0.55],
             ),
             MatrixTelemetrySource::CpuPower => (
                 "PPT".to_string(),
@@ -1467,35 +1554,35 @@ impl MatrixRenderer {
                     .unwrap_or_else(|| "--W".into()),
                 s_col,
             ),
-            MatrixTelemetrySource::Clock | MatrixTelemetrySource::Cycle => {
-                let now = Local::now();
-                ("TIME".to_string(), now.format("%H:%M").to_string(), [1.0, 1.0, 1.0])
-            }
+            MatrixTelemetrySource::Clock | MatrixTelemetrySource::Cycle => unreachable!(),
         };
 
-        let top_scale = 2.0f32;
-        let top_w = TextCanvas::measure_4x5(&top_lbl) * top_scale;
-        cv.draw_text_4x5_scaled(&top_lbl, (64.0 - top_w) * 0.5, 10.0, top_scale, s_col);
+        let top_scale = 3.1f32;
+        let top_spacing = 1.25f32;
+        let top_w = TextCanvas::measure_3x5(&top_lbl, top_spacing) * top_scale;
+        cv.draw_text_3x5_scaled(&top_lbl, (64.0 - top_w) * 0.5, 7.5, top_scale, top_spacing, s_col);
 
-        let raw_w = TextCanvas::measure_5x7(&val_txt).max(1.0);
-        let val_scale = (52.0 / raw_w).clamp(1.6, 3.6);
+        let val_spacing = 1.35f32;
+        let raw_w = TextCanvas::measure_3x5(&val_txt, val_spacing).max(1.0);
+        let val_scale = (52.0 / raw_w).clamp(3.0, 4.6);
         let val_w = raw_w * val_scale;
-        let val_h = 7.0 * val_scale;
-        let val_y = 25.0 + (26.0 - val_h) * 0.5;
-        cv.draw_text_5x7_scaled(&val_txt, (64.0 - val_w) * 0.5, val_y, val_scale, val_col);
+        let val_h = 5.0 * val_scale;
+        let val_y = 29.0 + (26.0 - val_h) * 0.5;
+        cv.draw_text_3x5_scaled(&val_txt, (64.0 - val_w) * 0.5, val_y, val_scale, val_spacing, val_col);
         cv
     }
 
     fn build_scroll_canvas(&self, text: &str, t: f32, col: [f32; 3]) -> TextCanvas {
         let mut cv = TextCanvas::new();
         let msg = if text.trim().is_empty() { "9800X3D" } else { text.trim() };
-        let scale = 4.4f32;
-        let msg_w = TextCanvas::measure_5x7(msg) * scale;
-        let span = (msg_w + 68.0).max(1.0);
-        let offset = (t * 26.0).rem_euclid(span);
+        let scale = 5.0f32;
+        let spacing = 1.6f32;
+        let msg_w = TextCanvas::measure_5x7(msg, spacing) * scale;
+        let span = (msg_w + 72.0).max(1.0);
+        let offset = (t * 20.0).rem_euclid(span);
         let x0 = 66.0 - offset;
         let y0 = (64.0 - 7.0 * scale) * 0.5;
-        cv.draw_text_5x7_scaled(msg, x0, y0, scale, col);
+        cv.draw_text_5x7_scaled(msg, x0, y0, scale, spacing, col);
         cv
     }
 
@@ -1513,11 +1600,12 @@ impl MatrixRenderer {
         } else {
             [1.0, 1.0, 1.0]
         };
-        let raw_w = TextCanvas::measure_5x7(&text).max(1.0);
-        let scale = (30.0 / raw_w).clamp(1.6, 2.7);
+        let spacing = 1.25f32;
+        let raw_w = TextCanvas::measure_3x5(&text, spacing).max(1.0);
+        let scale = (31.0 / raw_w).clamp(2.8, 4.2);
         let tw = raw_w * scale;
-        let th = 7.0 * scale;
-        cv.draw_text_5x7_scaled(&text, (64.0 - tw) * 0.5, 32.0 - th * 0.5, scale, col);
+        let th = 5.0 * scale;
+        cv.draw_text_3x5_scaled(&text, 33.0 - tw * 0.5, 32.5 - th * 0.5, scale, spacing, col);
         cv
     }
 }
@@ -2928,8 +3016,17 @@ mod tests {
     fn chunky_5x7_font_covers_alphanumerics_and_renders_crisp_text() {
         for ch in ('0'..='9').chain('A'..='Z') {
             let (w, rows) = glyph_5x7(ch);
-            assert!((4..=5).contains(&w));
+            assert!((3..=5).contains(&w));
             assert!(rows.iter().any(|&r| r != 0), "empty glyph for {ch}");
+        }
+        assert_ne!(glyph_5x7('M'), glyph_5x7('N'), "M and N must be distinct");
+        let (_, zero_rows) = glyph_5x7('0');
+        assert_eq!(zero_rows[1] & 0b01110, 0, "0 should have an open interior hole");
+
+        for ch in ('0'..='9').chain(['C', 'P', 'U', 'G', 'R', 'L', 'D', 'T', 'W']) {
+            let (w, rows) = glyph_3x5(ch);
+            assert!((3..=5).contains(&w));
+            assert!(rows.iter().any(|&r| r != 0), "empty 3x5 glyph for {ch}");
         }
 
         let mut renderer = MatrixRenderer::new();
