@@ -54,6 +54,46 @@ pub const ARMOURY_SERVICES: &[&str] = &[
     "LightingService",
 ];
 
+pub const ASUS_SCHEDULED_TASKS: &[&str] = &[
+    r"\ASUS\ASUS DIPAwayMode",
+    r"\ASUS\ASUS AISuiteIII",
+    r"\ASUS\GpuFanHelper",
+    r"\ASUS\ArmourySocketServer",
+    r"\ASUS\AcPowerNotification",
+    r"\ASUS\P508PowerAgent_sdk",
+];
+
+const ASUS_HELPER_PROCESSES: &[&str] = &[
+    "DipAwayMode.exe",
+    "GpuFanHelper.exe",
+    "AISuite3.exe",
+];
+
+fn set_asus_scheduled_tasks_enabled(enable: bool) -> usize {
+    let flag = if enable { "/ENABLE" } else { "/DISABLE" };
+    let mut changed = 0usize;
+    for task in ASUS_SCHEDULED_TASKS {
+        if let Ok(out) = Command::new("schtasks")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/Change", "/TN", task, flag])
+            .output()
+        {
+            if out.status.success() {
+                changed += 1;
+            }
+        }
+    }
+    if !enable {
+        for proc_name in ASUS_HELPER_PROCESSES {
+            let _ = Command::new("taskkill")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/F", "/IM", proc_name])
+                .output();
+        }
+    }
+    changed
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ServiceInfo {
@@ -210,8 +250,11 @@ pub fn stop_all_asus_services(include_armoury: bool) -> Result<usize, String> {
     unsafe {
         let _ = CloseServiceHandle(scm);
     }
-    crate::log_info!("Stopped/disabled {stopped} ASUS service(s)");
-    Ok(stopped)
+    let disabled_tasks = set_asus_scheduled_tasks_enabled(false);
+    crate::log_info!(
+        "Stopped/disabled {stopped} ASUS service(s) and {disabled_tasks} scheduled task(s)"
+    );
+    Ok(stopped + disabled_tasks)
 }
 
 pub fn start_all_asus_services(include_armoury: bool) -> Result<usize, String> {
@@ -265,7 +308,10 @@ pub fn start_all_asus_services(include_armoury: bool) -> Result<usize, String> {
     unsafe {
         let _ = CloseServiceHandle(scm);
     }
-    crate::log_info!("Started/re-enabled {started} ASUS service(s)");
+    let enabled_tasks = set_asus_scheduled_tasks_enabled(true);
+    crate::log_info!(
+        "Started/re-enabled {started} ASUS service(s) and {enabled_tasks} scheduled task(s)"
+    );
     Ok(started)
 }
 
@@ -582,5 +628,12 @@ mod tests {
 
         let xml_user = build_startup_task_xml(r"D:\G-Helper\g-helper-z13.exe", false);
         assert!(xml_user.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    }
+
+    #[test]
+    fn asus_scheduled_tasks_cover_dipawaymode_and_ai_suite() {
+        assert!(ASUS_SCHEDULED_TASKS.contains(&r"\ASUS\ASUS DIPAwayMode"));
+        assert!(ASUS_SCHEDULED_TASKS.contains(&r"\ASUS\ASUS AISuiteIII"));
+        assert!(ASUS_SCHEDULED_TASKS.contains(&r"\ASUS\GpuFanHelper"));
     }
 }
