@@ -1368,7 +1368,7 @@ impl MatrixRenderer {
                 if media.frames.len() > 1 {
                     let delay = media.frames[self.media_frame_idx % media.frames.len()].delay_ms;
                     let scaled_delay =
-                        ((delay as f32) * (100.0 / cfg.speed_pct.max(10) as f32)).max(15.0) as u64;
+                        ((delay as f32) / matrix_speed_mult(cfg.speed_pct)).max(15.0) as u64;
                     if self.media_frame_started.elapsed() >= Duration::from_millis(scaled_delay) {
                         self.media_frame_idx = (self.media_frame_idx + 1) % media.frames.len();
                         self.media_frame_started = Instant::now();
@@ -1377,7 +1377,7 @@ impl MatrixRenderer {
             }
         }
 
-        let t = self.start.elapsed().as_secs_f32() * (cfg.speed_pct as f32 / 100.0);
+        let t = self.start.elapsed().as_secs_f32() * matrix_speed_mult(cfg.speed_pct);
         let p_col = rgb_u8_to_f32(cfg.color_primary);
         let s_col = rgb_u8_to_f32(cfg.color_secondary);
 
@@ -1613,7 +1613,16 @@ impl MatrixRenderer {
 /// Maps normalized `[0.0, 1.0]` RGB values through the RYUO III brightness curve (`0..=150%`):
 /// - `0%`: complete blackout (`[0, 0, 0]`).
 /// - `1..=100%`: linear ramp starting at `0.11` (the old `25%` visibility threshold) up to `1.00`.
-/// - `101..=150%`: overdrive mesh-punch boost (gamma lift, midtone gain, and gentle multi-die
+/// Maps unified `0..=100%` animation speed slider to a `0.15x..=2.0x` multiplier (`50%` ~= `1.08x`).
+#[inline]
+pub fn matrix_speed_mult(speed_pct: u8) -> f32 {
+    0.15 + (speed_pct.min(100) as f32 / 100.0) * 1.85
+}
+
+/// Maps RYUO III brightness (`0..=100%`) so the display's physical ~25% threshold is the bottom of the range:
+/// - `0%`: off (`[0, 0, 0]`)
+/// - `1..=80%`: linear ramp starting at `0.11` (the old `25%` visibility threshold) up to `1.00`.
+/// - `81..=100%`: overdrive mesh-punch boost (gamma lift, midtone gain, and gentle multi-die
 ///   luminance bleed when saturated channels exceed `1.0`).
 pub fn apply_matrix_brightness(rgb: [f32; 3], brightness_pct: u8) -> [u8; 3] {
     if brightness_pct == 0 {
@@ -1627,8 +1636,8 @@ pub fn apply_matrix_brightness(rgb: [f32; 3], brightness_pct: u8) -> [u8; 3] {
         return [0, 0, 0];
     }
 
-    if brightness_pct <= 100 {
-        let t = (brightness_pct as f32) / 100.0;
+    if brightness_pct <= 80 {
+        let t = (brightness_pct as f32) / 80.0;
         let scale = 0.11 + 0.89 * t;
         [
             (r * scale * 255.0).round() as u8,
@@ -1636,12 +1645,12 @@ pub fn apply_matrix_brightness(rgb: [f32; 3], brightness_pct: u8) -> [u8; 3] {
             (b * scale * 255.0).round() as u8,
         ]
     } else {
-        let overdrive = ((brightness_pct.min(150) as f32) - 100.0) / 50.0;
-        let gain = 1.0 + overdrive * 0.75;
-        let gamma = 1.0 - overdrive * 0.18;
+        let overdrive = ((brightness_pct.min(100) as f32) - 80.0) / 20.0;
+        let gain = 1.0 + overdrive * 0.65;
+        let gamma = 1.0 - overdrive * 0.16;
         let raw_v = peak.powf(gamma) * gain;
         let v = raw_v.min(1.0);
-        let bleed = ((raw_v - 1.0).max(0.0) * 0.28).min(0.22);
+        let bleed = ((raw_v - 1.0).max(0.0) * 0.26).min(0.18);
         let map_ch = |ch: f32| -> u8 {
             let norm = ch / peak;
             let boosted = (norm + (1.0 - norm) * bleed) * v;
@@ -1873,7 +1882,7 @@ impl FireSim {
     }
 
     fn step(&mut self, dt: f32, cfg: &MatrixConfig) {
-        let speed = (cfg.speed_pct as f32 / 60.0).clamp(0.25, 2.5);
+        let speed = (matrix_speed_mult(cfg.speed_pct) * 1.25).clamp(0.20, 2.5);
         self.accum = (self.accum + dt * speed).min(0.15);
         let fixed_dt = 1.0 / 32.0;
         while self.accum >= fixed_dt {
@@ -1907,7 +1916,7 @@ impl FireSim {
 
     fn step_fixed(&mut self, dt: f32, cfg: &MatrixConfig) {
         self.time += dt;
-        let intensity = (cfg.fire_intensity_pct as f32 / 100.0).clamp(0.25, 1.15);
+        let intensity = 0.25 + (cfg.fire_intensity_pct.min(100) as f32 / 100.0) * 0.85;
 
         // 1. Stochastic wind gusts (non-periodic random walk)
         self.wind_timer -= dt;
@@ -3342,35 +3351,37 @@ mod tests {
     }
 
     #[test]
-    fn matrix_brightness_remaps_dead_zone_and_overdrives_to_150() {
+    fn matrix_brightness_remaps_dead_zone_and_overdrives_within_100() {
         assert_eq!(apply_matrix_brightness([1.0, 1.0, 1.0], 0), [0, 0, 0]);
-        assert_eq!(apply_matrix_brightness([0.0, 0.0, 0.0], 150), [0, 0, 0]);
+        assert_eq!(apply_matrix_brightness([0.0, 0.0, 0.0], 100), [0, 0, 0]);
 
         let w1 = apply_matrix_brightness([1.0, 1.0, 1.0], 1);
         let w25 = apply_matrix_brightness([1.0, 1.0, 1.0], 25);
         let w50 = apply_matrix_brightness([1.0, 1.0, 1.0], 50);
+        let w80 = apply_matrix_brightness([1.0, 1.0, 1.0], 80);
         let w100 = apply_matrix_brightness([1.0, 1.0, 1.0], 100);
         assert!(w1[0] >= 30, "1% should start above old 25% floor: {w1:?}");
-        assert!(w1[0] < w25[0] && w25[0] < w50[0] && w50[0] < w100[0]);
+        assert!(w1[0] < w25[0] && w25[0] < w50[0] && w50[0] < w80[0]);
+        assert_eq!(w80, [255, 255, 255]);
         assert_eq!(w100, [255, 255, 255]);
 
+        let mid_80 = apply_matrix_brightness([0.5, 0.25, 0.0], 80);
+        assert_eq!(mid_80, [128, 64, 0]);
         let mid_100 = apply_matrix_brightness([0.5, 0.25, 0.0], 100);
-        assert_eq!(mid_100, [128, 64, 0]);
-        let mid_150 = apply_matrix_brightness([0.5, 0.25, 0.0], 150);
         assert!(
-            mid_150[0] > mid_100[0] && mid_150[1] > mid_100[1],
-            "150% should boost midtones: 100%={mid_100:?}, 150%={mid_150:?}"
+            mid_100[0] > mid_80[0] && mid_100[1] > mid_80[1],
+            "100% should boost midtones: 80%={mid_80:?}, 100%={mid_100:?}"
         );
         assert!(
-            mid_150[0] > mid_150[1] && mid_150[1] > mid_150[2],
-            "150% should preserve hue ordering: {mid_150:?}"
+            mid_100[0] > mid_100[1] && mid_100[1] > mid_100[2],
+            "100% should preserve hue ordering: {mid_100:?}"
         );
 
-        let red_150 = apply_matrix_brightness([1.0, 0.0, 0.0], 150);
-        assert_eq!(red_150[0], 255);
+        let red_100 = apply_matrix_brightness([1.0, 0.0, 0.0], 100);
+        assert_eq!(red_100[0], 255);
         assert!(
-            red_150[1] > 0 && red_150[1] < 70,
-            "150% should add gentle multi-die luminance lift on saturated red: {red_150:?}"
+            red_100[1] > 0 && red_100[1] < 70,
+            "100% should add gentle multi-die luminance lift on saturated red: {red_100:?}"
         );
     }
 

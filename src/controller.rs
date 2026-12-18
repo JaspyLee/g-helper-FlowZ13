@@ -455,7 +455,7 @@ impl Controller {
             .name("aura-worker".into())
             .spawn(move || {
                 let start = Instant::now();
-                let mut last_static: Option<(AuraMode, [u8; 3], u8, u8)> = None;
+                let mut last_static: Option<(AuraMode, [u8; 3], u8, u8, bool)> = None;
                 let mut ryuo_sync = RyuoAuraSyncState::new();
 
                 while !stop_aura.load(Ordering::Relaxed) {
@@ -466,6 +466,7 @@ impl Controller {
                         color,
                         brightness,
                         saturation,
+                        hyper_sat,
                         ryuo_style,
                         matrix_active,
                         matrix_rot,
@@ -479,6 +480,7 @@ impl Controller {
                             c.aura_color,
                             c.aura_brightness_pct,
                             c.aura_saturation_pct,
+                            c.aura_hyper_saturation,
                             c.aura_ryuo_style,
                             c.matrix.enabled && c.matrix.mode != MatrixMode::Off,
                             c.matrix.rotation_deg,
@@ -491,17 +493,25 @@ impl Controller {
                         last_static = None;
                         std::thread::sleep(Duration::from_millis(250));
                     } else if mode == AuraMode::Off || brightness == 0 {
-                        if last_static != Some((AuraMode::Off, [0; 3], 0, 0)) {
-                            let _ = ctrl_aura.aura.apply(AuraMode::Off, speed, color, 0, saturation);
-                            last_static = Some((AuraMode::Off, [0; 3], 0, 0));
+                        if last_static != Some((AuraMode::Off, [0; 3], 0, 0, false)) {
+                            let _ = ctrl_aura
+                                .aura
+                                .apply(AuraMode::Off, speed, color, 0, saturation, hyper_sat);
+                            last_static = Some((AuraMode::Off, [0; 3], 0, 0, false));
                         }
                         std::thread::sleep(Duration::from_millis(200));
                     } else if mode == AuraMode::Static {
-                        if last_static != Some((AuraMode::Static, color, brightness, saturation)) {
-                            let _ = ctrl_aura
-                                .aura
-                                .apply(AuraMode::Static, speed, color, brightness, saturation);
-                            last_static = Some((AuraMode::Static, color, brightness, saturation));
+                        if last_static != Some((AuraMode::Static, color, brightness, saturation, hyper_sat)) {
+                            let _ = ctrl_aura.aura.apply(
+                                AuraMode::Static,
+                                speed,
+                                color,
+                                brightness,
+                                saturation,
+                                hyper_sat,
+                            );
+                            last_static =
+                                Some((AuraMode::Static, color, brightness, saturation, hyper_sat));
                         }
                         std::thread::sleep(Duration::from_millis(150));
                     } else if mode == AuraMode::RyuoSync {
@@ -516,6 +526,7 @@ impl Controller {
                             speed,
                             brightness,
                             saturation,
+                            hyper_sat,
                             start.elapsed().as_secs_f32(),
                             AURA_DIRECT_LEDS_PER_CH,
                         );
@@ -532,6 +543,7 @@ impl Controller {
                             color,
                             brightness,
                             saturation,
+                            hyper_sat,
                             start.elapsed().as_secs_f32(),
                             AURA_DIRECT_LEDS_PER_CH,
                         );
@@ -1380,6 +1392,7 @@ impl Controller {
                 cfg.aura_speed,
                 cfg.aura_brightness_pct,
                 cfg.aura_saturation_pct,
+                cfg.aura_hyper_saturation,
                 0.0,
                 AURA_DIRECT_LEDS_PER_CH,
             );
@@ -1391,6 +1404,7 @@ impl Controller {
             cfg.aura_color,
             cfg.aura_brightness_pct,
             cfg.aura_saturation_pct,
+            cfg.aura_hyper_saturation,
         )
     }
 

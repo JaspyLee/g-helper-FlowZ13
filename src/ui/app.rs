@@ -951,10 +951,20 @@ impl GHelperApp {
                         ui,
                         "Saturation",
                         &mut cfg.aura_saturation_pct,
-                        0..=200,
+                        0..=100,
                         "%",
                     )
                     .changed()
+                    {
+                        aura_dirty = true;
+                    }
+
+                    if ui
+                        .add(Checkbox::new(
+                            &mut cfg.aura_hyper_saturation,
+                            "Hyper Saturation (pure-die vivid boost)",
+                        ))
+                        .changed()
                     {
                         aura_dirty = true;
                     }
@@ -968,6 +978,7 @@ impl GHelperApp {
                             c.aura_ryuo_style = cfg.aura_ryuo_style;
                             c.aura_brightness_pct = cfg.aura_brightness_pct;
                             c.aura_saturation_pct = cfg.aura_saturation_pct;
+                            c.aura_hyper_saturation = cfg.aura_hyper_saturation;
                             let _ = c.save();
                         }
                         if cfg.aura_mode == AuraMode::Off
@@ -1517,7 +1528,7 @@ impl GHelperApp {
                         ui,
                         "Flame Intensity",
                         &mut m_cfg.fire_intensity_pct,
-                        25..=100,
+                        0..=100,
                         "%",
                     )
                     .changed()
@@ -1906,10 +1917,12 @@ impl GHelperApp {
                         }
                     });
 
-                    let mut rad_pct = m_cfg.screen_radius_pct * 100.0;
-                    if labeled_slider_f32(ui, "Radius", &mut rad_pct, 3.0..=50.0, "%", 1).changed()
+                    let mut rad_pct =
+                        ((m_cfg.screen_radius_pct - 0.03) / 0.47 * 100.0).clamp(0.0, 100.0);
+                    if labeled_slider_f32(ui, "Radius", &mut rad_pct, 0.0..=100.0, "%", 0).changed()
                     {
-                        m_cfg.screen_radius_pct = (rad_pct / 100.0).clamp(0.03, 0.50);
+                        m_cfg.screen_radius_pct =
+                            (0.03 + (rad_pct / 100.0) * 0.47).clamp(0.03, 0.50);
                         dirty = true;
                     }
                     ui.grid(2, 10.0, |ui, c_idx| {
@@ -1921,16 +1934,20 @@ impl GHelperApp {
                                 m_cfg.screen_center_x = (x_pct / 100.0).clamp(0.0, 1.0);
                                 dirty = true;
                             }
+                            let mut sat_pct =
+                                ((m_cfg.screen_saturation - 0.5) / 1.5 * 100.0).clamp(0.0, 100.0);
                             if labeled_slider_f32(
                                 ui,
                                 "Saturation",
-                                &mut m_cfg.screen_saturation,
-                                0.5..=2.0,
-                                "",
-                                2,
+                                &mut sat_pct,
+                                0.0..=100.0,
+                                "%",
+                                0,
                             )
                             .changed()
                             {
+                                m_cfg.screen_saturation =
+                                    (0.5 + (sat_pct / 100.0) * 1.5).clamp(0.5, 2.0);
                                 dirty = true;
                             }
                         } else {
@@ -1941,16 +1958,20 @@ impl GHelperApp {
                                 m_cfg.screen_center_y = (y_pct / 100.0).clamp(0.0, 1.0);
                                 dirty = true;
                             }
+                            let mut gam_pct =
+                                ((m_cfg.screen_gamma - 0.5) / 1.7 * 100.0).clamp(0.0, 100.0);
                             if labeled_slider_f32(
                                 ui,
                                 "Gamma",
-                                &mut m_cfg.screen_gamma,
-                                0.5..=2.2,
-                                "",
-                                2,
+                                &mut gam_pct,
+                                0.0..=100.0,
+                                "%",
+                                0,
                             )
                             .changed()
                             {
+                                m_cfg.screen_gamma =
+                                    (0.5 + (gam_pct / 100.0) * 1.7).clamp(0.5, 2.2);
                                 dirty = true;
                             }
                         }
@@ -2068,12 +2089,12 @@ impl GHelperApp {
                         }
                     }
 
-                    if labeled_slider_u8(ui, "Brightness", &mut m_cfg.brightness_pct, 0..=150, "%")
+                    if labeled_slider_u8(ui, "Brightness", &mut m_cfg.brightness_pct, 0..=100, "%")
                         .changed()
                     {
                         dirty = true;
                     }
-                    if labeled_slider_u8(ui, "Speed", &mut m_cfg.speed_pct, 10..=200, "%").changed()
+                    if labeled_slider_u8(ui, "Speed", &mut m_cfg.speed_pct, 0..=100, "%").changed()
                     {
                         dirty = true;
                     }
@@ -2950,13 +2971,13 @@ impl GHelperApp {
                                 ui,
                                 "Card Opacity",
                                 &mut card_pct,
-                                10.0..=100.0,
+                                0.0..=100.0,
                                 "%",
                                 0,
                             )
                             .changed()
                             {
-                                cfg.glass_card_opacity = (card_pct / 100.0).clamp(0.10, 1.0);
+                                cfg.glass_card_opacity = (card_pct / 100.0).clamp(0.0, 1.0);
                                 dirty = true;
                             }
                         } else {
