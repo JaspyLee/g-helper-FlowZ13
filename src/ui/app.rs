@@ -1798,6 +1798,107 @@ impl GHelperApp {
                         });
                     }
                 }
+                MatrixMode::GtaViHud => {
+                    ui.separator();
+                    let bound_port = crate::gta_hud::listener_bound_port()
+                        .unwrap_or(m_cfg.gta_hud_port);
+                    let pkts = crate::gta_hud::packet_count();
+                    ui.horizontal(|ui| {
+                        status_pill(
+                            ui,
+                            &format!("UDP 127.0.0.1:{bound_port} • {pkts} pkts"),
+                            ROG_CYAN,
+                        );
+                        if ui.add(Button::new("Copy Rust Hook").small()).clicked() {
+                            let snippet = format!(
+                                "use g_helper_x3d::gta_hud::GtaHudClient;\n\
+                                 let hud = GtaHudClient::local_default()?;\n\
+                                 hud.set_health(85)?;\n\
+                                 hud.set_armor(50)?;\n\
+                                 hud.set_stamina(90)?;\n\
+                                 hud.set_ammo(24, 30, 180)?;\n\
+                                 hud.set_wanted(3, true)?;"
+                            );
+                            ui.ctx.copy_text(snippet);
+                            ui.ctx.toast(
+                                Some(Icon::Copy),
+                                "Copied GtaHudClient Rust snippet",
+                            );
+                        }
+                    });
+
+                    if ui
+                        .add(Toggle::new(&mut m_cfg.gta_hud_demo).label("Auto Demo Mode"))
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+
+                    if !m_cfg.gta_hud_demo {
+                        let mut st = crate::gta_hud::get_state();
+                        let mut hud_changed = false;
+                        if labeled_slider_u8(ui, "Health", &mut st.health, 0..=100, "%")
+                            .changed()
+                        {
+                            hud_changed = true;
+                        }
+                        if labeled_slider_u8(ui, "Armor", &mut st.armor, 0..=100, "%")
+                            .changed()
+                        {
+                            hud_changed = true;
+                        }
+                        if labeled_slider_u8(ui, "Stamina", &mut st.stamina, 0..=100, "%")
+                            .changed()
+                        {
+                            hud_changed = true;
+                        }
+                        let mut clip_u8 = st.ammo_clip.min(60) as u8;
+                        if labeled_slider_u8(ui, "Ammo Clip", &mut clip_u8, 0..=60, "")
+                            .changed()
+                        {
+                            st.ammo_clip = clip_u8 as u16;
+                            st.ammo_clip_max = st.ammo_clip_max.max(st.ammo_clip).max(30);
+                            hud_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.caption("Wanted:");
+                            for stars in 0..=5u8 {
+                                let active = st.wanted_level == stars;
+                                let lbl = if stars == 0 {
+                                    "0★".to_string()
+                                } else {
+                                    format!("{stars}★")
+                                };
+                                let btn = if active {
+                                    Button::new(&lbl).small().prominent()
+                                } else {
+                                    Button::new(&lbl).small()
+                                };
+                                if ui.add(btn).clicked() {
+                                    st.wanted_level = stars;
+                                    hud_changed = true;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(Checkbox::new(&mut st.wanted_flashing, "Police Strobe"))
+                                .changed()
+                            {
+                                hud_changed = true;
+                            }
+                            if ui
+                                .add(Checkbox::new(&mut st.reloading, "Reloading"))
+                                .changed()
+                            {
+                                hud_changed = true;
+                            }
+                        });
+                        if hud_changed {
+                            crate::gta_hud::set_state(st);
+                        }
+                    }
+                }
                 MatrixMode::Telemetry => {
                     ui.separator();
                     ui.horizontal(|ui| {

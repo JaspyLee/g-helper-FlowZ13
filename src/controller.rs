@@ -324,6 +324,12 @@ impl Controller {
             })
             .ok();
 
+        // 5. GTA VI HUD Loopback UDP Hook Listener (127.0.0.1:27645)
+        let gta_port = self.config.lock().matrix.gta_hud_port;
+        if let Some(bound) = crate::gta_hud::spawn_udp_listener(gta_port, Arc::clone(&self.stop)) {
+            crate::log_info!("GTA VI HUD UDP hook listening on 127.0.0.1:{bound}");
+        }
+
         // 4. Live Desktop-Behind-Window Lens Capture (WDA_EXCLUDEFROMCAPTURE + FastDesktopCapturer)
         let ctrl_lens = Arc::clone(self);
         let stop_lens = Arc::clone(&self.stop);

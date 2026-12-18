@@ -1326,8 +1326,26 @@ impl MatrixRenderer {
             self.fire_sim.step(raw_dt, cfg);
         }
 
+        let gta_state = if cfg.mode == MatrixMode::GtaViHud {
+            Some(if cfg.gta_hud_demo {
+                demo_gta_hud_state(t)
+            } else {
+                crate::gta_hud::get_state()
+            })
+        } else {
+            None
+        };
+        let gta_damage = if cfg.mode == MatrixMode::GtaViHud && !cfg.gta_hud_demo {
+            crate::gta_hud::damage_flash_intensity()
+        } else {
+            0.0
+        };
+
         let canvas = match cfg.mode {
             MatrixMode::Telemetry => Some(self.build_telemetry_canvas(cfg, snap, t, p_col, s_col)),
+            MatrixMode::GtaViHud => {
+                gta_state.map(|st| self.build_gta_hud_canvas(st, t))
+            }
             MatrixMode::ScrollingText => Some(self.build_scroll_canvas(&cfg.custom_text, t, p_col)),
             _ => None,
         };
@@ -1352,7 +1370,8 @@ impl MatrixRenderer {
                     }
                     MatrixMode::StaticColor => p_col,
                     MatrixMode::Breathing => {
-                        let pulse = 0.15 + 0.85 * (0.5 + 0.5 * (t * 2.2).sin());
+                        let raw = 0.5 + 0.5 * (t * 2.2).sin();
+                        let pulse = if raw < 0.08 { 0.0 } else { raw.powf(0.76) };
                         [p_col[0] * pulse, p_col[1] * pulse, p_col[2] * pulse]
                     }
                     MatrixMode::RainbowSpiral => {
@@ -1364,19 +1383,29 @@ impl MatrixRenderer {
                         let v1 = (ux * 3.2 + t * 1.4).sin();
                         let v2 = (uy * 3.2 - t * 1.1).sin();
                         let v3 = ((ux + uy) * 2.5 + t * 0.9).sin();
-                        let v = (v1 + v2 + v3 + 3.0) / 6.0;
-                        [
+                        let v = ((v1 + v2 + v3 + 3.0) / 6.0).clamp(0.0, 1.0);
+                        let c = [
                             p_col[0] * v + s_col[0] * (1.0 - v),
                             p_col[1] * v + s_col[1] * (1.0 - v),
                             p_col[2] * v + s_col[2] * (1.0 - v),
-                        ]
+                        ];
+                        [c[0].powf(0.82), c[1].powf(0.82), c[2].powf(0.82)]
                     }
                     MatrixMode::MatrixRain => sample_matrix_rain(ux, uy, t, p_col),
                     MatrixMode::Fire => self.fire_sim.sample(ux, uy, t, cfg),
+                    MatrixMode::Fireflies => sample_fireflies(ux, uy, t, p_col, s_col),
+                    MatrixMode::WarpComets => sample_warp_comets(ux, uy, t, p_col, s_col),
+                    MatrixMode::Lightning => sample_lightning(ux, uy, t, s_col),
+                    MatrixMode::PulseRings => sample_pulse_rings(ux, uy, t, p_col, s_col),
                     MatrixMode::Radar => sample_radar(ux, uy, t, p_col, s_col),
                     MatrixMode::Starfield => sample_starfield(ux, uy, t, s_col),
                     MatrixMode::Telemetry | MatrixMode::ScrollingText => {
                         canvas.as_ref().map_or([0.0; 3], |cv| cv.sample_crisp(ux, uy))
+                    }
+                    MatrixMode::GtaViHud => {
+                        let ammo_rgb = canvas.as_ref().map_or([0.0; 3], |cv| cv.sample_crisp(ux, uy));
+                        let st = gta_state.unwrap_or_default();
+                        sample_gta_hud(ux, uy, t, st, gta_damage, ammo_rgb)
                     }
                     MatrixMode::CustomMedia => self
                         .loaded_media
@@ -1472,6 +1501,28 @@ impl MatrixRenderer {
         let x0 = 66.0 - offset;
         let y0 = (64.0 - 7.0 * scale) * 0.5;
         cv.draw_text_5x7_scaled(msg, x0, y0, scale, col);
+        cv
+    }
+
+    fn build_gta_hud_canvas(&self, st: crate::gta_hud::GtaHudState, t: f32) -> TextCanvas {
+        let mut cv = TextCanvas::new();
+        let low_ammo = st.ammo_clip_max > 0 && st.ammo_clip <= (st.ammo_clip_max / 5).max(3);
+        let blink_on = ((t * 5.0) as i32) % 2 == 0;
+        let text = if st.reloading {
+            "RLD".to_string()
+        } else {
+            st.ammo_clip.to_string()
+        };
+        let col = if st.reloading || (low_ammo && blink_on) {
+            [1.0, 0.20, 0.32]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let raw_w = TextCanvas::measure_5x7(&text).max(1.0);
+        let scale = (30.0 / raw_w).clamp(1.6, 2.7);
+        let tw = raw_w * scale;
+        let th = 7.0 * scale;
+        cv.draw_text_5x7_scaled(&text, (64.0 - tw) * 0.5, 32.0 - th * 0.5, scale, col);
         cv
     }
 }
@@ -1590,18 +1641,18 @@ fn sample_calibration_pattern(ux: f32, uy: f32, pat: CalibrationPattern) -> [f32
 fn sample_matrix_rain(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
     let col_idx = ((ux + 1.0) * 6.0).floor() as i32;
     let seed = ((col_idx * 73 + 19) & 0xFF) as f32 / 255.0;
-    let speed = 0.7 + seed * 0.9;
+    let speed = 0.72 + seed * 0.95;
     let head_y = ((t * speed + seed * 3.7).rem_euclid(2.6)) - 1.3;
     let dist = head_y - uy;
     if (0.0..0.95).contains(&dist) {
-        let tail = (1.0 - dist / 0.95).powf(2.0);
-        if dist < 0.14 {
-            [0.85, 1.0, 0.85]
+        if dist < 0.20 {
+            [0.95, 1.0, 0.95]
         } else {
+            let tail = 0.42 + 0.58 * (1.0 - dist / 0.95).powf(1.5);
             [
-                (col[0] * 0.3 + 0.15) * tail,
-                (col[1] * 0.3 + 0.85) * tail,
-                (col[2] * 0.3 + 0.35) * tail,
+                (col[0] * 0.22 + 0.08) * tail,
+                (col[1] * 0.25 + 0.88) * tail,
+                (col[2] * 0.22 + 0.28) * tail,
             ]
         }
     } else {
@@ -1989,26 +2040,343 @@ fn sample_radar(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [
     let ang = uy.atan2(ux);
     let sweep = (t * 2.6).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
     let diff = (sweep - ang).rem_euclid(std::f32::consts::TAU);
-    let beam = if diff < 1.1 { (1.0 - diff / 1.1).powf(2.2) } else { 0.0 };
-    let ring = if (r - 0.82).abs() < 0.09 { 0.28 } else { 0.0 };
+    let beam = if diff < 1.15 {
+        let k = 1.0 - diff / 1.15;
+        if diff < 0.18 { 1.0 } else { 0.35 + 0.65 * k.powf(1.8) }
+    } else {
+        0.0
+    };
+    let ring = if (r - 0.84).abs() < 0.10 { 0.58 } else { 0.0 };
+
+    // 4 high-contrast pulsing pinpoint targets that flash when the sweep crosses them
+    const BLIPS: [(f32, f32); 4] = [
+        (0.42, -0.32),
+        (-0.48, -0.26),
+        (-0.24, 0.52),
+        (0.50, 0.38),
+    ];
+    let mut blip_glow = 0.0f32;
+    for &(bx, by) in &BLIPS {
+        let b_ang = by.atan2(bx);
+        let b_diff = (sweep - b_ang).rem_euclid(std::f32::consts::TAU);
+        let flash = (1.0 - b_diff / 2.2).max(0.0).powf(1.6);
+        let d = ((ux - bx).powi(2) + (uy - by).powi(2)).sqrt();
+        if d < 0.18 && flash > 0.05 {
+            let core = if d < 0.10 { 1.0 } else { (1.0 - (d - 0.10) / 0.08).max(0.0) };
+            blip_glow = blip_glow.max(core * flash);
+        }
+    }
+
     [
-        s_col[0] * beam + p_col[0] * ring,
-        s_col[1] * beam + p_col[1] * ring,
-        s_col[2] * beam + p_col[2] * ring,
+        (s_col[0] * beam + p_col[0] * ring + blip_glow * 1.0).clamp(0.0, 1.0),
+        (s_col[1] * beam + p_col[1] * ring + blip_glow * 0.95).clamp(0.0, 1.0),
+        (s_col[2] * beam + p_col[2] * ring + blip_glow * 0.55).clamp(0.0, 1.0),
     ]
 }
 
 fn sample_starfield(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
+    let mut best = 0.0f32;
+    for i in 0..16 {
+        let seed = ((i * 97 + 31) & 0xFF) as f32 / 255.0;
+        let star_r = ((t * (0.58 + seed * 0.52) + seed * 2.3).rem_euclid(1.08)) + 0.06;
+        let ang_c = ((i as f32 + 0.5) / 16.0 - 0.5) * std::f32::consts::TAU;
+        let (ca, sa) = (ang_c.cos(), ang_c.sin());
+        let sx = star_r * ca;
+        let sy = star_r * sa;
+        let d = ((ux - sx).powi(2) + (uy - sy).powi(2)).sqrt();
+        let tx = (star_r - 0.12).max(0.02) * ca;
+        let ty = (star_r - 0.12).max(0.02) * sa;
+        let dt = ((ux - tx).powi(2) + (uy - ty).powi(2)).sqrt();
+        let head = if d < 0.11 { 1.0 } else { (1.0 - (d - 0.11) / 0.09).max(0.0) };
+        let tail = (1.0 - dt / 0.13).max(0.0) * 0.65;
+        let amp = (0.55 + 0.45 * star_r).min(1.0);
+        best = best.max((head + tail) * amp);
+    }
+    let g = best.clamp(0.0, 1.0);
+    [
+        (col[0] * 0.35 + 0.65) * g,
+        (col[1] * 0.35 + 0.65) * g,
+        (col[2] * 0.35 + 0.65) * g,
+    ]
+}
+
+fn sample_fireflies(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for i in 0..8 {
+        let f = i as f32;
+        let s1 = ((i * 73 + 17) & 0xFF) as f32 / 255.0;
+        let s2 = ((i * 131 + 53) & 0xFF) as f32 / 255.0;
+        let fx = (t * (0.35 + s1 * 0.35) + f * 1.7).sin() * 0.66
+            + (t * 0.72 + f * 3.1).cos() * 0.18;
+        let fy = (t * (0.30 + s2 * 0.40) + f * 2.4).cos() * 0.66
+            + (t * 0.61 + f * 1.9).sin() * 0.18;
+        let pulse = ((t * (1.2 + s1 * 0.9) + s2 * 6.28).sin() * 0.5 + 0.5).powf(2.6);
+        if pulse < 0.08 {
+            continue;
+        }
+        let d = ((ux - fx).powi(2) + (uy - fy).powi(2)).sqrt();
+        let glow = if d < 0.12 {
+            1.0
+        } else {
+            (1.0 - ((d - 0.12) / 0.13)).max(0.0)
+        } * pulse;
+        let c = if i % 2 == 0 {
+            [s_col[0] * 0.45 + 0.55, s_col[1] * 0.45 + 0.55, s_col[2] * 0.45 + 0.55]
+        } else {
+            [p_col[0] * 0.45 + 0.55, p_col[1] * 0.45 + 0.55, p_col[2] * 0.45 + 0.55]
+        };
+        out[0] = (out[0] + c[0] * glow).clamp(0.0, 1.0);
+        out[1] = (out[1] + c[1] * glow).clamp(0.0, 1.0);
+        out[2] = (out[2] + c[2] * glow).clamp(0.0, 1.0);
+    }
+    out
+}
+
+fn sample_warp_comets(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for i in 0..4 {
+        let f = i as f32;
+        let period = 1.65 + (i as f32) * 0.35;
+        let phase = (t * 0.95 + f * 0.61).rem_euclid(period) / period;
+        let ang = (f * 1.15 + ((t * 0.95 + f * 0.61) / period).floor() * 0.93).sin() * 0.85
+            + std::f32::consts::FRAC_PI_4;
+        let (dx, dy) = (ang.cos(), ang.sin());
+        let (px, py) = (-dy, dx);
+        let offset = (((i * 97 + 13) % 100) as f32 / 100.0 - 0.5) * 1.05;
+        let travel = phase * 2.8 - 1.4;
+        let hx = dx * travel + px * offset;
+        let hy = dy * travel + py * offset;
+        let d_head = ((ux - hx).powi(2) + (uy - hy).powi(2)).sqrt();
+        let head = if d_head < 0.125 {
+            1.0
+        } else {
+            (1.0 - (d_head - 0.125) / 0.11).max(0.0)
+        };
+        let mut tail = 0.0f32;
+        for seg in 1..=3 {
+            let s = seg as f32;
+            let tx = hx - dx * (s * 0.14);
+            let ty = hy - dy * (s * 0.14);
+            let dt = ((ux - tx).powi(2) + (uy - ty).powi(2)).sqrt();
+            let k = if dt < 0.10 { 1.0 } else { (1.0 - (dt - 0.10) / 0.10).max(0.0) };
+            tail = tail.max(k * (1.0 - s * 0.24));
+        }
+        let c = if i % 2 == 0 { s_col } else { p_col };
+        out[0] = (out[0] + head + c[0] * tail).clamp(0.0, 1.0);
+        out[1] = (out[1] + head + c[1] * tail).clamp(0.0, 1.0);
+        out[2] = (out[2] + head + c[2] * tail).clamp(0.0, 1.0);
+    }
+    out
+}
+
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    if len2 < 1e-6 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let u = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
+    let cx = ax + u * abx;
+    let cy = ay + u * aby;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn sample_lightning(ux: f32, uy: f32, t: f32, s_col: [f32; 3]) -> [f32; 3] {
+    let slot = (t * 2.1).floor() as i32;
+    let local = (t * 2.1).fract();
+    // Double-flicker electric bolt in first 45% of each strike window, pure black between
+    let flash = if local < 0.14 {
+        1.0
+    } else if (0.20..0.36).contains(&local) {
+        0.75 * (1.0 - (local - 0.20) / 0.16)
+    } else {
+        0.0
+    };
+    if flash <= 0.02 {
+        return [0.0, 0.0, 0.0];
+    }
+    let h = |k: i32| -> f32 {
+        let v = (((slot as u32).wrapping_mul(1103515245) ^ (k as u32).wrapping_mul(2654435761))
+            & 0xFFFF) as f32;
+        (v / 65535.0) * 2.0 - 1.0
+    };
+    let pts = [
+        (h(1) * 0.45, -0.95),
+        (h(2) * 0.55, -0.32),
+        (h(3) * 0.55, 0.28),
+        (h(4) * 0.48, 0.95),
+    ];
+    let mut min_d = 9.9f32;
+    for w in pts.windows(2) {
+        min_d = min_d.min(dist_to_segment(ux, uy, w[0].0, w[0].1, w[1].0, w[1].1));
+    }
+    // Side branch from mid-bolt
+    min_d = min_d.min(dist_to_segment(
+        ux,
+        uy,
+        pts[1].0,
+        pts[1].1,
+        (pts[1].0 + h(5) * 0.6).clamp(-0.9, 0.9),
+        pts[1].1 + 0.55,
+    ));
+
+    let bolt = if min_d < 0.12 {
+        1.0
+    } else {
+        (1.0 - (min_d - 0.12) / 0.12).max(0.0)
+    } * flash;
+    [
+        (bolt * (0.75 + s_col[0] * 0.25)).clamp(0.0, 1.0),
+        (bolt * (0.88 + s_col[1] * 0.12)).clamp(0.0, 1.0),
+        bolt.clamp(0.0, 1.0),
+    ]
+}
+
+fn sample_pulse_rings(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [f32; 3] {
     let r = (ux * ux + uy * uy).sqrt();
-    let ang = ((uy.atan2(ux) / std::f32::consts::TAU + 0.5) * 16.0).floor() as i32;
-    let seed = ((ang * 97 + 31) & 0xFF) as f32 / 255.0;
-    let star_r = ((t * (0.55 + seed * 0.45) + seed * 2.0).rem_euclid(1.05)) + 0.05;
-    let ang_center = ((ang as f32 + 0.5) / 16.0 - 0.5) * std::f32::consts::TAU;
-    let sx = star_r * ang_center.cos();
-    let sy = star_r * ang_center.sin();
-    let d = ((ux - sx).powi(2) + (uy - sy).powi(2)).sqrt();
-    let glow = (1.0 - d / 0.19).max(0.0).powf(2.0) * (r.min(1.0));
-    [col[0] * glow + glow * 0.4, col[1] * glow + glow * 0.4, col[2] * glow + glow * 0.4]
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let phase = (t * 0.85 + i as f32 * 0.333).rem_euclid(1.0);
+        let ring_r = phase * 1.15;
+        let d = (r - ring_r).abs();
+        let ring = if d < 0.11 {
+            1.0
+        } else {
+            (1.0 - (d - 0.11) / 0.08).max(0.0)
+        } * (1.0 - phase * 0.65);
+        let c = if i % 2 == 0 { s_col } else { p_col };
+        out[0] = (out[0] + c[0] * ring).clamp(0.0, 1.0);
+        out[1] = (out[1] + c[1] * ring).clamp(0.0, 1.0);
+        out[2] = (out[2] + c[2] * ring).clamp(0.0, 1.0);
+    }
+    let beat = ((t * 0.85 * std::f32::consts::TAU).sin() * 0.5 + 0.5).powf(2.0);
+    if r < 0.18 && beat > 0.15 {
+        let hub = if r < 0.11 { 1.0 } else { (1.0 - (r - 0.11) / 0.07).max(0.0) } * beat;
+        out[0] = out[0].max(hub);
+        out[1] = out[1].max(hub);
+        out[2] = out[2].max(hub);
+    }
+    out
+}
+
+fn demo_gta_hud_state(t: f32) -> crate::gta_hud::GtaHudState {
+    let cycle = (t * 0.45).rem_euclid(12.0);
+    let health = if cycle < 8.0 {
+        (100.0 - cycle * 9.5).round() as u8
+    } else {
+        (24.0 + (cycle - 8.0) * 19.0).round() as u8
+    };
+    let armor = ((0.5 + 0.5 * (t * 0.35).cos()) * 100.0).round() as u8;
+    let stamina = ((0.5 + 0.5 * (t * 0.9).sin()) * 100.0).round() as u8;
+    let mag_step = ((t * 2.2) as u16) % 34;
+    let reloading = mag_step >= 30;
+    let ammo_clip = if reloading { 0 } else { 30 - mag_step };
+    let wanted_level = (((t * 0.4) as u8) % 6).min(5);
+    crate::gta_hud::GtaHudState {
+        health: health.clamp(12, 100),
+        armor,
+        stamina,
+        ammo_clip,
+        ammo_clip_max: 30,
+        ammo_reserve: 210u16.saturating_sub(mag_step),
+        wanted_level,
+        wanted_flashing: true,
+        reloading,
+        damage_flash_ms: 0,
+    }
+}
+
+fn sample_gta_hud(
+    ux: f32,
+    uy: f32,
+    t: f32,
+    st: crate::gta_hud::GtaHudState,
+    damage_flash: f32,
+    ammo_rgb: [f32; 3],
+) -> [f32; 3] {
+    let mut out = ammo_rgb;
+    let r = (ux * ux + uy * uy).sqrt();
+
+    // 1. Top Arc: 5 Wanted Stars (uy around -0.70)
+    if st.wanted_level > 0 {
+        let phase = ((t * 6.5) as i32) & 1;
+        for s in 0..5u8 {
+            let sx = -0.52 + (s as f32) * 0.26;
+            let sy = -0.70 + (sx * sx) * 0.22;
+            let d = ((ux - sx).powi(2) + (uy - sy).powi(2)).sqrt();
+            if s < st.wanted_level && d < 0.14 {
+                let core = if d < 0.085 {
+                    1.0
+                } else {
+                    (1.0 - (d - 0.085) / 0.055).max(0.0)
+                };
+                let c = if st.wanted_flashing {
+                    if ((s as i32) + phase) % 2 == 0 {
+                        [1.0, 0.14, 0.18]
+                    } else {
+                        [0.15, 0.55, 1.0]
+                    }
+                } else {
+                    [1.0, 0.88, 0.30]
+                };
+                out[0] = out[0].max(c[0] * core);
+                out[1] = out[1].max(c[1] * core);
+                out[2] = out[2].max(c[2] * core);
+            }
+        }
+    }
+
+    // 2. Left Curved Rim Arc: Health (outer) + Armor (inner) filling bottom -> top
+    if (0.64..=1.02).contains(&r) && ux < -0.30 && uy.abs() < 0.78 {
+        let frac = ((0.76 - uy) / 1.52).clamp(0.0, 1.0);
+        if r >= 0.78 {
+            if frac <= (st.health as f32 / 100.0) {
+                let urgent = st.health <= 25 && (((t * 7.0) as i32) & 1 == 0);
+                let hc = if urgent {
+                    [1.0, 0.10, 0.15]
+                } else {
+                    [0.10, 1.0, 0.35]
+                };
+                out = [out[0].max(hc[0]), out[1].max(hc[1]), out[2].max(hc[2])];
+            }
+        } else if st.armor > 0 && frac <= (st.armor as f32 / 100.0) {
+            out = [out[0].max(0.20), out[1].max(0.85), out[2].max(1.0)];
+        }
+    }
+
+    // 3. Right Curved Rim Arc: Stamina filling bottom -> top
+    if (0.76..=1.02).contains(&r) && ux > 0.30 && uy.abs() < 0.78 {
+        let frac = ((0.76 - uy) / 1.52).clamp(0.0, 1.0);
+        if frac <= (st.stamina as f32 / 100.0) {
+            let sc = if st.stamina <= 20 {
+                [1.0, 0.65, 0.08]
+            } else {
+                [0.15, 0.88, 1.0]
+            };
+            out = [out[0].max(sc[0]), out[1].max(sc[1]), out[2].max(sc[2])];
+        }
+    }
+
+    // 4. Bottom Micro-Bar: Clip Progress (uy in 0.62..0.78)
+    if (0.62..=0.78).contains(&uy) && ux.abs() < 0.48 {
+        let bar_frac = ((ux + 0.48) / 0.96).clamp(0.0, 1.0);
+        let fill = if st.ammo_clip_max > 0 {
+            (st.ammo_clip as f32 / st.ammo_clip_max as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if bar_frac <= fill {
+            out = [out[0].max(1.0), out[1].max(0.72), out[2].max(0.18)];
+        }
+    }
+
+    // 5. Damage Flash Rim
+    if damage_flash > 0.02 && r > 0.84 {
+        out[0] = (out[0] + damage_flash).clamp(0.0, 1.0);
+    }
+
+    out
 }
 
 // ============================================================================
@@ -2690,6 +3058,55 @@ mod tests {
                 || (left[1] - right[1]).abs() > 0.1
                 || (left[2] - right[2]).abs() > 0.1,
             "rainbow fire should vary hue across the flame: left={left:?}, right={right:?}"
+        );
+    }
+
+    #[test]
+    fn new_pinpoint_effects_and_gta_hud_render_correctly() {
+        let mut renderer = MatrixRenderer::new();
+        for mode in [
+            MatrixMode::Fireflies,
+            MatrixMode::WarpComets,
+            MatrixMode::Lightning,
+            MatrixMode::PulseRings,
+        ] {
+            let cfg = MatrixConfig {
+                enabled: true,
+                mode,
+                brightness_pct: 100,
+                ..Default::default()
+            };
+            let grid = renderer.render_grid(&cfg, &SensorSnapshot::default());
+            let lit = grid
+                .iter()
+                .flatten()
+                .filter(|px| px[0] > 15 || px[1] > 15 || px[2] > 15)
+                .count();
+            assert!(
+                lit > 0 || mode == MatrixMode::Lightning,
+                "mode {mode:?} should render LEDs"
+            );
+        }
+
+        crate::gta_hud::set_wanted(4, false);
+        crate::gta_hud::set_health(80);
+        crate::gta_hud::set_ammo(18, 30, 120);
+        let cfg_hud = MatrixConfig {
+            enabled: true,
+            mode: MatrixMode::GtaViHud,
+            brightness_pct: 100,
+            gta_hud_demo: false,
+            ..Default::default()
+        };
+        let g_wanted = renderer.render_grid(&cfg_hud, &SensorSnapshot::default());
+        let lit_hud = g_wanted
+            .iter()
+            .flatten()
+            .filter(|px| px[0] > 20 || px[1] > 20 || px[2] > 20)
+            .count();
+        assert!(
+            lit_hud > 20,
+            "GTA VI HUD should render crisp bars, stars, and ammo: {lit_hud}"
         );
     }
 }

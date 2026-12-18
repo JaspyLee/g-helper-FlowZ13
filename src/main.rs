@@ -2,6 +2,7 @@
 
 mod config;
 mod controller;
+pub use g_helper_x3d::gta_hud;
 mod hardware;
 mod logger;
 mod ui;
