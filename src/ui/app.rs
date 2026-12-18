@@ -1,6 +1,6 @@
 use crate::config::{
-    AuraMode, AuraSpeed, MatrixMode, MatrixTelemetrySource, OsBackdropMode, PerformanceMode,
-    TvWakeMethod,
+    AuraMode, AuraSpeed, FirePalette, MatrixMode, MatrixTelemetrySource, OsBackdropMode,
+    PerformanceMode, TvWakeMethod,
 };
 use crate::controller::{Controller, UiSignal};
 use crate::hardware::controllers::{
@@ -1694,6 +1694,84 @@ impl GHelperApp {
             }
 
             match m_cfg.mode {
+                MatrixMode::Fire => {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.caption("Fire Style:");
+                        let mut pal_idx = FirePalette::ALL
+                            .iter()
+                            .position(|&p| p == m_cfg.fire_palette)
+                            .unwrap_or(0);
+                        let pal_labels: Vec<&str> =
+                            FirePalette::ALL.iter().map(|p| p.label()).collect();
+                        if ui.add(Segmented::new(&mut pal_idx, &pal_labels)).changed() {
+                            m_cfg.fire_palette = FirePalette::ALL[pal_idx];
+                            dirty = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Toggle::new(&mut m_cfg.fire_sparks_enabled).label("Shooting Sparks"))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+
+                    if labeled_slider_u8(
+                        ui,
+                        "Flame Intensity",
+                        &mut m_cfg.fire_intensity_pct,
+                        25..=100,
+                        "%",
+                    )
+                    .changed()
+                    {
+                        dirty = true;
+                    }
+
+                    if m_cfg.fire_palette == FirePalette::TwoColor {
+                        ui.horizontal(|ui| {
+                            ui.caption("Base:");
+                            let mut c1 = rgb_to_color(m_cfg.fire_color_base);
+                            if ui.color_picker(&mut c1).changed() {
+                                m_cfg.fire_color_base = color_to_rgb(c1);
+                                dirty = true;
+                            }
+                            ui.space(8.0);
+                            ui.caption("Core / Sparks:");
+                            let mut c2 = rgb_to_color(m_cfg.fire_color_tip);
+                            if ui.color_picker(&mut c2).changed() {
+                                m_cfg.fire_color_tip = color_to_rgb(c2);
+                                dirty = true;
+                            }
+                            ui.space(6.0);
+                            if ui.add(Button::new("Swap").small()).clicked() {
+                                std::mem::swap(
+                                    &mut m_cfg.fire_color_base,
+                                    &mut m_cfg.fire_color_tip,
+                                );
+                                dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.caption("Presets:");
+                            for (name, base, tip) in [
+                                ("Campfire", [255, 42, 10], [255, 220, 75]),
+                                ("Ice Blue", [20, 70, 255], [90, 245, 255]),
+                                ("Arcane", [145, 20, 255], [255, 110, 235]),
+                                ("Toxic", [15, 190, 65], [200, 255, 80]),
+                            ] {
+                                if ui.add(Button::new(name).small()).clicked() {
+                                    m_cfg.fire_color_base = base;
+                                    m_cfg.fire_color_tip = tip;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    }
+                }
                 MatrixMode::Telemetry => {
                     ui.separator();
                     ui.horizontal(|ui| {

@@ -424,6 +424,29 @@ impl MatrixTelemetrySource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirePalette {
+    Classic,
+    TwoColor,
+    Rainbow,
+}
+
+impl FirePalette {
+    pub const ALL: [FirePalette; 3] = [
+        FirePalette::Classic,
+        FirePalette::TwoColor,
+        FirePalette::Rainbow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FirePalette::Classic => "Classic",
+            FirePalette::TwoColor => "Two-Color",
+            FirePalette::Rainbow => "Rainbow RGB",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MatrixConfig {
@@ -436,6 +459,11 @@ pub struct MatrixConfig {
     pub fps: u8,
     pub color_primary: [u8; 3],
     pub color_secondary: [u8; 3],
+    pub fire_palette: FirePalette,
+    pub fire_color_base: [u8; 3],
+    pub fire_color_tip: [u8; 3],
+    pub fire_sparks_enabled: bool,
+    pub fire_intensity_pct: u8,
     pub telemetry_source: MatrixTelemetrySource,
     pub custom_text: String,
     pub media_path: String,
@@ -460,6 +488,11 @@ impl Default for MatrixConfig {
             fps: 20,
             color_primary: [235, 38, 60],
             color_secondary: [56, 189, 248],
+            fire_palette: FirePalette::Classic,
+            fire_color_base: [255, 42, 10],
+            fire_color_tip: [255, 220, 75],
+            fire_sparks_enabled: true,
+            fire_intensity_pct: 75,
             telemetry_source: MatrixTelemetrySource::Cycle,
             custom_text: "9800X3D".to_string(),
             media_path: String::new(),

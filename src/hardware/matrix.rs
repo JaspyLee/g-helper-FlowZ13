@@ -9,7 +9,7 @@
 //!   - 768-byte Bulk OUT write: 16 blocks × 48 bytes (16 R, 16 G, 16 B) for LEDs `1..=255` + 1 pad.
 //!   - Followed by 65-byte HID input ACK (`[0xEE, 0x40, 0x00, ...]`).
 
-use crate::config::{MatrixConfig, MatrixMode, MatrixTelemetrySource};
+use crate::config::{FirePalette, MatrixConfig, MatrixMode, MatrixTelemetrySource};
 use crate::hardware::aura::{enumerate_asus_hid, HidEndpoint};
 use crate::hardware::sensors::SensorSnapshot;
 use chrono::Local;
@@ -1230,6 +1230,8 @@ fn sample_media_bilinear(media: &LoadedMedia, frame_idx: usize, ux: f32, uy: f32
 
 pub struct MatrixRenderer {
     start: Instant,
+    last_fire_step: Instant,
+    fire_sim: FireSim,
     loaded_media: Option<LoadedMedia>,
     media_error: Option<String>,
     media_frame_idx: usize,
@@ -1241,6 +1243,8 @@ impl MatrixRenderer {
         let now = Instant::now();
         Self {
             start: now,
+            last_fire_step: now,
+            fire_sim: FireSim::new(),
             loaded_media: None,
             media_error: None,
             media_frame_idx: 0,
@@ -1310,6 +1314,16 @@ impl MatrixRenderer {
         let p_col = rgb_u8_to_f32(cfg.color_primary);
         let s_col = rgb_u8_to_f32(cfg.color_secondary);
 
+        if cfg.mode == MatrixMode::Fire {
+            let now = Instant::now();
+            let raw_dt = now
+                .saturating_duration_since(self.last_fire_step)
+                .as_secs_f32()
+                .clamp(0.005, 0.08);
+            self.last_fire_step = now;
+            self.fire_sim.step(raw_dt, cfg);
+        }
+
         let canvas = match cfg.mode {
             MatrixMode::Telemetry => Some(self.build_telemetry_canvas(cfg, snap, t, p_col, s_col)),
             MatrixMode::ScrollingText => Some(self.build_scroll_canvas(&cfg.custom_text, t, p_col)),
@@ -1354,7 +1368,7 @@ impl MatrixRenderer {
                         ]
                     }
                     MatrixMode::MatrixRain => sample_matrix_rain(ux, uy, t, p_col),
-                    MatrixMode::Fire => sample_fire(ux, uy, t),
+                    MatrixMode::Fire => self.fire_sim.sample(ux, uy, t, cfg),
                     MatrixMode::Radar => sample_radar(ux, uy, t, p_col, s_col),
                     MatrixMode::Starfield => sample_starfield(ux, uy, t, s_col),
                     MatrixMode::Telemetry | MatrixMode::ScrollingText => {
@@ -1500,19 +1514,266 @@ fn sample_matrix_rain(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn sample_fire(ux: f32, uy: f32, t: f32) -> [f32; 3] {
-    // uy = +1 is bottom (hottest), uy = -1 is top (tips)
-    let height = ((1.0 - uy) * 0.5).clamp(0.0, 1.0);
-    let flicker = 0.65
-        + 0.35
-            * ((ux * 5.0 + t * 5.2).sin() * (uy * 4.0 + t * 7.1).cos()
-                + (ux * 9.0 - t * 6.0).sin())
-            * 0.5;
-    let intensity = ((1.0 - height * 0.92) * flicker).clamp(0.0, 1.0);
-    let r = (intensity * 1.4).min(1.0);
-    let g = (intensity - 0.35).max(0.0) * 1.3;
-    let b = (intensity - 0.78).max(0.0) * 1.8;
-    [r, g.min(1.0), b.min(1.0)]
+const FIRE_W: usize = 24;
+const FIRE_H: usize = 24;
+const MAX_FIRE_SPARKS: usize = 18;
+
+#[derive(Debug, Clone, Copy)]
+struct FireSpark {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    age: f32,
+    life: f32,
+    hue_offset: f32,
+    seed: f32,
+}
+
+struct FireSim {
+    heat: [[f32; FIRE_W]; FIRE_H],
+    sparks: Vec<FireSpark>,
+    rng: u64,
+    accum: f32,
+    time: f32,
+    wind: f32,
+}
+
+impl FireSim {
+    fn new() -> Self {
+        let mut sim = Self {
+            heat: [[0.0; FIRE_W]; FIRE_H],
+            sparks: Vec::with_capacity(MAX_FIRE_SPARKS),
+            rng: 0x9E37_79B9_7F4A_7C15,
+            accum: 0.0,
+            time: 0.0,
+            wind: 0.0,
+        };
+        // Pre-warm the coal bed & flame column so the first frame is already burning
+        let default_cfg = MatrixConfig::default();
+        for _ in 0..24 {
+            sim.step_fixed(1.0 / 32.0, &default_cfg);
+        }
+        sim
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
+    }
+
+    fn rand_f32(&mut self) -> f32 {
+        (self.next_u32() as f32) / (u32::MAX as f32)
+    }
+
+    fn step(&mut self, dt: f32, cfg: &MatrixConfig) {
+        let speed = (cfg.speed_pct as f32 / 60.0).clamp(0.25, 2.5);
+        self.accum = (self.accum + dt * speed).min(0.15);
+        let fixed_dt = 1.0 / 32.0;
+        while self.accum >= fixed_dt {
+            self.step_fixed(fixed_dt, cfg);
+            self.accum -= fixed_dt;
+        }
+    }
+
+    fn step_fixed(&mut self, dt: f32, cfg: &MatrixConfig) {
+        self.time += dt;
+        let intensity = (cfg.fire_intensity_pct as f32 / 100.0).clamp(0.25, 1.15);
+
+        // Gentle shifting campfire draft
+        let target_wind =
+            (self.time * 0.9).sin() * 0.42 + (self.time * 2.3).cos() * 0.22;
+        self.wind = self.wind * 0.86 + target_wind * 0.14;
+
+        // 1. Seed bottom ember coal bed (rows 22..24) with mounded heat + random crackles
+        for y in (FIRE_H - 2)..FIRE_H {
+            for x in 0..FIRE_W {
+                let ux = (x as f32 / (FIRE_W - 1) as f32) * 2.0 - 1.0;
+                let mound = (1.0 - (ux * 0.95).powi(2)).max(0.0).powf(0.65);
+                let pulse = 0.72 + 0.28 * (self.time * 5.2 + ux * 4.1).sin();
+                let r = self.rand_f32();
+                let crackle = if r > 0.93 {
+                    1.15 + self.rand_f32() * 0.35
+                } else {
+                    0.78 + r * 0.34
+                };
+                let target = (mound * pulse * crackle * (0.68 + 0.45 * intensity)).clamp(0.0, 1.45);
+                self.heat[y][x] = self.heat[y][x] * 0.45 + target * 0.55;
+            }
+        }
+
+        // 2. Buoyant upward convection with wind-biased 3-tap diffusion & flame cutouts
+        let mut next = self.heat;
+        for y in 0..(FIRE_H - 2) {
+            let h_frac = 1.0 - (y as f32 / (FIRE_H - 1) as f32);
+            for x in 0..FIRE_W {
+                let ux = (x as f32 / (FIRE_W - 1) as f32) * 2.0 - 1.0;
+                let drift = self.wind * (0.4 + h_frac * 0.9);
+                let src_xf = (x as f32 - drift).clamp(0.0, (FIRE_W - 1) as f32);
+                let sx0 = src_xf.floor() as usize;
+                let sx1 = (sx0 + 1).min(FIRE_W - 1);
+                let tx = src_xf - sx0 as f32;
+
+                let below = self.heat[y + 1][sx0] * (1.0 - tx) + self.heat[y + 1][sx1] * tx;
+                let below2 = self.heat[(y + 2).min(FIRE_H - 1)][x];
+                let left = self.heat[y + 1][sx0.saturating_sub(1)];
+                let right = self.heat[y + 1][(sx1 + 1).min(FIRE_W - 1)];
+
+                let advected = below * 0.52 + below2 * 0.24 + (left + right) * 0.12;
+                let edge_cool = ux.abs().powf(2.1) * 0.11;
+                let turb = self.rand_f32();
+                // Occasional turbulent pocket creates licking/detaching flame tongues
+                let cut = if turb < 0.12 { 0.14 } else { 0.0 };
+                let cool = (0.042 + 0.058 * h_frac + edge_cool + cut + turb * 0.045)
+                    / (0.55 + 0.55 * intensity);
+                next[y][x] = (advected - cool).clamp(0.0, 1.35);
+            }
+        }
+        self.heat = next;
+
+        // 3. Update & emit shooting campfire sparks
+        for sp in &mut self.sparks {
+            sp.age += dt;
+            sp.vx = sp.vx * 0.975 + self.wind * 0.35 * dt;
+            sp.vy = (sp.vy * 0.985 - 0.15 * dt).clamp(-2.4, -0.55);
+            let flutter = (sp.age * 11.5 + sp.seed * 6.28).sin() * 0.22;
+            sp.x += (sp.vx + flutter) * dt;
+            sp.y += sp.vy * dt;
+        }
+        self.sparks
+            .retain(|sp| sp.age < sp.life && sp.y > -1.25 && sp.x.abs() < 1.25);
+
+        if cfg.fire_sparks_enabled {
+            let spawn_chance = 0.26 * intensity;
+            if self.sparks.len() < MAX_FIRE_SPARKS && self.rand_f32() < spawn_chance {
+                let burst = if self.rand_f32() > 0.72 { 2 } else { 1 };
+                let origin_x = (self.rand_f32() - 0.5) * 1.15;
+                for _ in 0..burst {
+                    if self.sparks.len() >= MAX_FIRE_SPARKS {
+                        break;
+                    }
+                    let vx = (self.rand_f32() - 0.5) * 1.15 + self.wind * 0.3;
+                    let vy = -(1.05 + self.rand_f32() * 1.15) * (0.75 + 0.35 * intensity);
+                    let life = 0.48 + self.rand_f32() * 0.68;
+                    let hue_offset = self.rand_f32();
+                    let seed = self.rand_f32();
+                    let sx = (origin_x + (self.rand_f32() - 0.5) * 0.18).clamp(-0.75, 0.75);
+                    let sy = 0.74 + self.rand_f32() * 0.16;
+                    self.sparks.push(FireSpark {
+                        x: sx,
+                        y: sy,
+                        vx,
+                        vy,
+                        age: 0.0,
+                        life,
+                        hue_offset,
+                        seed,
+                    });
+                }
+            }
+        } else {
+            self.sparks.clear();
+        }
+    }
+
+    fn sample_heat_bilinear(&self, ux: f32, uy: f32) -> f32 {
+        let fx = ((ux * 0.5 + 0.5) * (FIRE_W - 1) as f32).clamp(0.0, (FIRE_W - 1) as f32);
+        let fy = ((uy * 0.5 + 0.5) * (FIRE_H - 1) as f32).clamp(0.0, (FIRE_H - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(FIRE_W - 1);
+        let y1 = (y0 + 1).min(FIRE_H - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let top = self.heat[y0][x0] * (1.0 - tx) + self.heat[y0][x1] * tx;
+        let bot = self.heat[y1][x0] * (1.0 - tx) + self.heat[y1][x1] * tx;
+        (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.35)
+    }
+
+    fn sample(&self, ux: f32, uy: f32, t: f32, cfg: &MatrixConfig) -> [f32; 3] {
+        let heat = self.sample_heat_bilinear(ux, uy);
+        let height = ((1.0 - uy) * 0.5).clamp(0.0, 1.0);
+
+        let mut spark_glow = 0.0f32;
+        let mut spark_hue = 0.0f32;
+        if cfg.fire_sparks_enabled {
+            for sp in &self.sparks {
+                let life_left = (1.0 - sp.age / sp.life).clamp(0.0, 1.0);
+                let twinkle = 0.55 + 0.45 * (sp.age * 24.0 + sp.seed * 12.0).sin().abs();
+                let d_head = ((ux - sp.x).powi(2) + (uy - sp.y).powi(2)).sqrt();
+                // Short glowing trail behind rising spark
+                let tx = sp.x - sp.vx * 0.055;
+                let ty = sp.y - sp.vy * 0.055;
+                let d_tail = ((ux - tx).powi(2) + (uy - ty).powi(2)).sqrt();
+
+                let head_glow = (1.0 - d_head / 0.14).max(0.0).powf(2.0) * life_left * twinkle;
+                let tail_glow = (1.0 - d_tail / 0.12).max(0.0).powf(2.2) * life_left * 0.48;
+                let contrib = head_glow + tail_glow;
+                if contrib > spark_glow {
+                    spark_hue = sp.hue_offset;
+                }
+                spark_glow += contrib;
+            }
+        }
+        let spark_glow = spark_glow.clamp(0.0, 1.35);
+
+        match cfg.fire_palette {
+            FirePalette::Classic => {
+                let h = heat.clamp(0.0, 1.1);
+                let base_r = (h * 1.45).min(1.0);
+                let base_g = ((h - 0.30).max(0.0) * 1.35).min(1.0);
+                let base_b = ((h - 0.74).max(0.0) * 1.9).min(1.0);
+                [
+                    (base_r + spark_glow * 1.0).clamp(0.0, 1.0),
+                    (base_g + spark_glow * 0.82).clamp(0.0, 1.0),
+                    (base_b + spark_glow * 0.38).clamp(0.0, 1.0),
+                ]
+            }
+            FirePalette::TwoColor => {
+                let c1 = rgb_u8_to_f32(cfg.fire_color_base);
+                let c2 = rgb_u8_to_f32(cfg.fire_color_tip);
+                let h = heat.clamp(0.0, 1.15);
+                let body = if h <= 0.48 {
+                    let k = (h / 0.48).powf(0.85);
+                    [c1[0] * k, c1[1] * k, c1[2] * k]
+                } else {
+                    let k = ((h - 0.48) / 0.52).clamp(0.0, 1.0);
+                    let hot = ((h - 0.86) / 0.29).clamp(0.0, 0.55);
+                    [
+                        (c1[0] * (1.0 - k) + c2[0] * k) * (1.0 - hot) + hot,
+                        (c1[1] * (1.0 - k) + c2[1] * k) * (1.0 - hot) + hot,
+                        (c1[2] * (1.0 - k) + c2[2] * k) * (1.0 - hot) + hot,
+                    ]
+                };
+                let sp_r = c2[0] * 0.65 + 0.35;
+                let sp_g = c2[1] * 0.65 + 0.35;
+                let sp_b = c2[2] * 0.65 + 0.35;
+                [
+                    (body[0] + spark_glow * sp_r).clamp(0.0, 1.0),
+                    (body[1] + spark_glow * sp_g).clamp(0.0, 1.0),
+                    (body[2] + spark_glow * sp_b).clamp(0.0, 1.0),
+                ]
+            }
+            FirePalette::Rainbow => {
+                let h = heat.clamp(0.0, 1.15);
+                let hue = (t * 0.24 + ux * 0.28 + height * 0.52).rem_euclid(1.0);
+                let sat = (1.0 - ((h - 0.78).max(0.0) * 1.1)).clamp(0.35, 1.0);
+                let val = (h * 1.25).clamp(0.0, 1.0);
+                let body = hsv_to_rgb(hue, sat, val);
+                let sp_rgb = hsv_to_rgb((t * 0.35 + spark_hue).rem_euclid(1.0), 0.75, 1.0);
+                [
+                    (body[0] + spark_glow * sp_rgb[0]).clamp(0.0, 1.0),
+                    (body[1] + spark_glow * sp_rgb[1]).clamp(0.0, 1.0),
+                    (body[2] + spark_glow * sp_rgb[2]).clamp(0.0, 1.0),
+                ]
+            }
+        }
+    }
 }
 
 fn sample_radar(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [f32; 3] {
@@ -2097,5 +2358,71 @@ mod tests {
             assert!(lit_cv > 200, "expected chunky scroll canvas pixels, got {lit_cv}");
             let _ = grid_scr;
         }
+    }
+
+    #[test]
+    fn fire_sim_crackles_and_emits_rising_sparks() {
+        let mut sim = FireSim::new();
+        let cfg = MatrixConfig {
+            enabled: true,
+            mode: MatrixMode::Fire,
+            fire_sparks_enabled: true,
+            fire_intensity_pct: 90,
+            ..Default::default()
+        };
+        let f0 = sim.sample(0.0, 0.2, 0.0, &cfg);
+        for _ in 0..60 {
+            sim.step(1.0 / 30.0, &cfg);
+        }
+        let f1 = sim.sample(0.0, 0.2, 2.0, &cfg);
+        assert_ne!(f0, f1, "campfire simulation should evolve dynamically");
+
+        let bot = sim.sample(0.0, 0.85, 2.0, &cfg);
+        let top = sim.sample(0.0, -0.85, 2.0, &cfg);
+        assert!(
+            bot[0] > top[0],
+            "coal bed at bottom should burn brighter than top tips: bot={bot:?}, top={top:?}"
+        );
+        assert!(
+            !sim.sparks.is_empty(),
+            "shooting sparks should be active when fire_sparks_enabled=true"
+        );
+        assert!(
+            sim.sparks.iter().all(|s| s.vy < 0.0),
+            "all shooting sparks must travel upward (vy < 0)"
+        );
+    }
+
+    #[test]
+    fn fire_palettes_support_classic_two_color_and_rainbow() {
+        let sim = FireSim::new();
+        let cfg_two = MatrixConfig {
+            mode: MatrixMode::Fire,
+            fire_palette: FirePalette::TwoColor,
+            fire_color_base: [15, 65, 255],
+            fire_color_tip: [80, 235, 255],
+            fire_sparks_enabled: false,
+            ..Default::default()
+        };
+        let px_two = sim.sample(0.0, 0.65, 1.0, &cfg_two);
+        assert!(
+            px_two[2] > px_two[0],
+            "blue/cyan two-color fire should be blue-dominant: {px_two:?}"
+        );
+
+        let cfg_rb = MatrixConfig {
+            mode: MatrixMode::Fire,
+            fire_palette: FirePalette::Rainbow,
+            fire_sparks_enabled: false,
+            ..Default::default()
+        };
+        let left = sim.sample(-0.55, 0.55, 0.5, &cfg_rb);
+        let right = sim.sample(0.55, 0.55, 0.5, &cfg_rb);
+        assert!(
+            (left[0] - right[0]).abs() > 0.1
+                || (left[1] - right[1]).abs() > 0.1
+                || (left[2] - right[2]).abs() > 0.1,
+            "rainbow fire should vary hue across the flame: left={left:?}, right={right:?}"
+        );
     }
 }
