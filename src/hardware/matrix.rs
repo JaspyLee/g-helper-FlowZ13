@@ -1873,7 +1873,13 @@ impl FireSim {
     }
 
     fn sample(&self, ux: f32, uy: f32, t: f32, cfg: &MatrixConfig) -> [f32; 3] {
-        let heat = self.sample_heat_bilinear(ux, uy);
+        let raw_heat = self.sample_heat_bilinear(ux, uy);
+        // Lift mid/low heat so flame tongues punch cleanly through a front fabric mesh
+        let heat = if raw_heat > 0.02 {
+            raw_heat.clamp(0.0, 1.15).powf(0.72)
+        } else {
+            0.0
+        };
         let height = ((1.0 - uy) * 0.5).clamp(0.0, 1.0);
 
         let mut spark_glow = 0.0f32;
@@ -1881,41 +1887,52 @@ impl FireSim {
         if cfg.fire_sparks_enabled {
             for sp in &self.sparks {
                 let life_left = (1.0 - sp.age / sp.life).clamp(0.0, 1.0);
-                // Stay at full brilliance for ~67% of flight so sparks pop on physical LEDs
-                let fade = (life_left * 3.0).clamp(0.0, 1.0);
-                let twinkle = 0.72 + 0.28 * (sp.age * 26.0 + sp.seed * 12.0).sin().abs();
+                // Stay at full brilliance for ~72% of flight so sparks pop on physical LEDs
+                let fade = (life_left * 3.5).clamp(0.0, 1.0);
+                let twinkle = 0.78 + 0.22 * (sp.age * 26.0 + sp.seed * 12.0).sin().abs();
 
                 let d_head = ((ux - sp.x).powi(2) + (uy - sp.y).powi(2)).sqrt();
-                let t1x = sp.x - sp.vx * 0.075;
-                let t1y = sp.y - sp.vy * 0.075;
+                let t1x = sp.x - sp.vx * 0.085;
+                let t1y = sp.y - sp.vy * 0.085;
                 let d_tail1 = ((ux - t1x).powi(2) + (uy - t1y).powi(2)).sqrt();
-                let t2x = sp.x - sp.vx * 0.15;
-                let t2y = sp.y - sp.vy * 0.15;
-                let d_tail2 = ((ux - t2x).powi(2) + (uy - t2y).powi(2)).sqrt();
 
-                let head_glow =
-                    (1.0 - (d_head / 0.22).powf(1.35)).max(0.0) * 1.55 * fade * twinkle;
-                let tail1 = (1.0 - (d_tail1 / 0.16).powf(1.5)).max(0.0) * 0.65 * fade;
-                let tail2 = (1.0 - (d_tail2 / 0.15).powf(1.6)).max(0.0) * 0.32 * fade;
-                let contrib = head_glow + tail1 + tail2;
+                // Flat-top 0.125 core guarantees >= 2-4 physical LEDs hit 100% brightness
+                let head_glow = if d_head < 0.125 {
+                    1.0
+                } else {
+                    (1.0 - ((d_head - 0.125) / 0.14).powf(1.2)).max(0.0)
+                } * 1.45
+                    * fade
+                    * twinkle;
+                let tail1 = if d_tail1 < 0.095 {
+                    0.75
+                } else {
+                    (1.0 - ((d_tail1 - 0.095) / 0.11).powf(1.3)).max(0.0) * 0.75
+                } * fade;
+
+                let contrib = head_glow + tail1;
                 if contrib > spark_glow {
                     spark_hue = sp.hue_offset;
                 }
                 spark_glow += contrib;
             }
         }
-        let spark_glow = spark_glow.clamp(0.0, 1.5);
+        let spark_glow = spark_glow.clamp(0.0, 1.35);
+        let s_mix = spark_glow.clamp(0.0, 1.0);
 
         match cfg.fire_palette {
             FirePalette::Classic => {
                 let h = heat.clamp(0.0, 1.15);
-                let base_r = (h * 1.48).min(1.0);
-                let base_g = ((h - 0.26).max(0.0) * 1.38).min(1.0);
-                let base_b = ((h - 0.72).max(0.0) * 1.9).min(1.0);
+                let base = [
+                    (h * 1.48).min(1.0),
+                    ((h - 0.22).max(0.0) * 1.38).min(1.0),
+                    ((h - 0.68).max(0.0) * 1.85).min(1.0),
+                ];
+                let sp = [1.0, 0.94, 0.62];
                 [
-                    (base_r + spark_glow * 1.0).clamp(0.0, 1.0),
-                    (base_g + spark_glow * 0.92).clamp(0.0, 1.0),
-                    (base_b + spark_glow * 0.55).clamp(0.0, 1.0),
+                    (base[0] * (1.0 - s_mix) + sp[0] * s_mix).clamp(0.0, 1.0),
+                    (base[1] * (1.0 - s_mix) + sp[1] * s_mix).clamp(0.0, 1.0),
+                    (base[2] * (1.0 - s_mix) + sp[2] * s_mix).clamp(0.0, 1.0),
                 ]
             }
             FirePalette::TwoColor => {
@@ -1923,7 +1940,7 @@ impl FireSim {
                 let c2 = rgb_u8_to_f32(cfg.fire_color_tip);
                 let h = heat.clamp(0.0, 1.15);
                 let body = if h <= 0.45 {
-                    let k = (h / 0.45).powf(0.82);
+                    let k = (h / 0.45).powf(0.80);
                     [c1[0] * k, c1[1] * k, c1[2] * k]
                 } else {
                     let k = ((h - 0.45) / 0.55).clamp(0.0, 1.0);
@@ -1934,13 +1951,15 @@ impl FireSim {
                         (c1[2] * (1.0 - k) + c2[2] * k) * (1.0 - hot) + hot,
                     ]
                 };
-                let sp_r = c2[0] * 0.5 + 0.5;
-                let sp_g = c2[1] * 0.5 + 0.5;
-                let sp_b = c2[2] * 0.5 + 0.5;
+                let sp = [
+                    c2[0] * 0.45 + 0.55,
+                    c2[1] * 0.45 + 0.55,
+                    c2[2] * 0.45 + 0.55,
+                ];
                 [
-                    (body[0] + spark_glow * sp_r).clamp(0.0, 1.0),
-                    (body[1] + spark_glow * sp_g).clamp(0.0, 1.0),
-                    (body[2] + spark_glow * sp_b).clamp(0.0, 1.0),
+                    (body[0] * (1.0 - s_mix) + sp[0] * s_mix).clamp(0.0, 1.0),
+                    (body[1] * (1.0 - s_mix) + sp[1] * s_mix).clamp(0.0, 1.0),
+                    (body[2] * (1.0 - s_mix) + sp[2] * s_mix).clamp(0.0, 1.0),
                 ]
             }
             FirePalette::Rainbow => {
@@ -1949,11 +1968,16 @@ impl FireSim {
                 let sat = (1.0 - ((h - 0.78).max(0.0) * 1.1)).clamp(0.35, 1.0);
                 let val = (h * 1.28).clamp(0.0, 1.0);
                 let body = hsv_to_rgb(hue, sat, val);
-                let sp_rgb = hsv_to_rgb((t * 0.35 + spark_hue).rem_euclid(1.0), 0.65, 1.0);
+                let sp_rgb = hsv_to_rgb((t * 0.35 + spark_hue).rem_euclid(1.0), 0.55, 1.0);
+                let sp = [
+                    sp_rgb[0] * 0.65 + 0.35,
+                    sp_rgb[1] * 0.65 + 0.35,
+                    sp_rgb[2] * 0.65 + 0.35,
+                ];
                 [
-                    (body[0] + spark_glow * (sp_rgb[0] * 0.65 + 0.35)).clamp(0.0, 1.0),
-                    (body[1] + spark_glow * (sp_rgb[1] * 0.65 + 0.35)).clamp(0.0, 1.0),
-                    (body[2] + spark_glow * (sp_rgb[2] * 0.65 + 0.35)).clamp(0.0, 1.0),
+                    (body[0] * (1.0 - s_mix) + sp[0] * s_mix).clamp(0.0, 1.0),
+                    (body[1] * (1.0 - s_mix) + sp[1] * s_mix).clamp(0.0, 1.0),
+                    (body[2] * (1.0 - s_mix) + sp[2] * s_mix).clamp(0.0, 1.0),
                 ]
             }
         }
@@ -2554,11 +2578,19 @@ mod tests {
             fire_intensity_pct: 80,
             ..Default::default()
         };
-        let f0 = sim.sample(0.0, 0.2, 0.0, &cfg);
+        let f0 = [
+            sim.sample(-0.35, -0.35, 0.0, &cfg),
+            sim.sample(0.0, -0.35, 0.0, &cfg),
+            sim.sample(0.35, -0.35, 0.0, &cfg),
+        ];
         for _ in 0..60 {
             sim.step(1.0 / 30.0, &cfg);
         }
-        let f1 = sim.sample(0.0, 0.2, 2.0, &cfg);
+        let f1 = [
+            sim.sample(-0.35, -0.35, 2.0, &cfg),
+            sim.sample(0.0, -0.35, 2.0, &cfg),
+            sim.sample(0.35, -0.35, 2.0, &cfg),
+        ];
         assert_ne!(f0, f1, "campfire simulation should evolve dynamically");
 
         // Flames must reach well into the mid-display (uy = 0.0)
