@@ -1,7 +1,10 @@
 //! Native USB HID control for ASUS Motherboard AURA LED Controller (`VID_0B05&PID_19AF`).
 //! Uses the ASUS Aura USB `0xEC` 65-byte HID output report protocol (no Armoury Crate / LightingService needed).
 
-use crate::config::{AuraMode, AuraSpeed};
+use crate::config::{AuraMode, AuraRyuoStyle, AuraSpeed};
+use crate::hardware::matrix::{
+    physical_led_norm, rotate_to_upright, LED_MAP, MATRIX_COLS, MATRIX_ROWS,
+};
 use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::mem::size_of;
@@ -501,6 +504,7 @@ pub fn build_aura_ec_packets(
             AuraMode::ColorCycle => 0x04,
             AuraMode::Rainbow => 0x05,
             AuraMode::Strobe => 0x03,
+            AuraMode::RyuoSync => 0x01,
         }
     };
     let speed_byte = if is_off {
@@ -701,6 +705,327 @@ pub fn render_aura_frame(
                 hsv_to_rgb_u8(hue, 1.0, bright)
             })
             .collect(),
+        AuraMode::RyuoSync => vec![scale_color(1.0); led_count],
+    }
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let h = if delta <= 1e-5 {
+        0.0
+    } else if (max_c - r).abs() <= 1e-5 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max_c - g).abs() <= 1e-5 {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let s = if max_c <= 1e-5 { 0.0 } else { delta / max_c };
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), max_c.clamp(0.0, 1.0))
+}
+
+fn hsv_to_rgb_f32(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32;
+    let f = h - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    let (r, g, b) = match i.rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+}
+
+#[inline]
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Stateful sampler that tracks the live upright ROG RYUO III 22×16 matrix frame
+/// and synthesizes smoothed, dynamically complemented per-LED Aura ARGB frames.
+pub struct RyuoAuraSyncState {
+    sectors: [[f32; 3]; 12],
+    dom_rgb: [f32; 3],
+    energy: f32,
+    mean_luma: f32,
+    initialized: bool,
+}
+
+impl Default for RyuoAuraSyncState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RyuoAuraSyncState {
+    pub fn new() -> Self {
+        Self {
+            sectors: [[0.0; 3]; 12],
+            dom_rgb: [0.0; 3],
+            energy: 0.0,
+            mean_luma: 0.0,
+            initialized: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame(
+        &mut self,
+        grid: &[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS],
+        rotation_deg: i32,
+        flip_h: bool,
+        matrix_active: bool,
+        style: AuraRyuoStyle,
+        speed: AuraSpeed,
+        brightness_pct: u8,
+        t_secs: f32,
+        led_count: usize,
+    ) -> Vec<[u8; 3]> {
+        if brightness_pct == 0 || led_count == 0 {
+            return vec![[0, 0, 0]; led_count];
+        }
+
+        let bright = (brightness_pct.min(100) as f32 / 100.0).powf(1.35);
+        let base_alpha: f32 = match speed {
+            AuraSpeed::Slow => 0.16,
+            AuraSpeed::Normal => 0.34,
+            AuraSpeed::Fast => 0.65,
+        };
+
+        let mut target_sectors = [[0.0f32; 3]; 12];
+        let mut target_dom = [0.0f32; 3];
+        let mut target_mean_luma = 0.0f32;
+        let mut target_energy = 0.0f32;
+
+        if matrix_active {
+            let mut sec_sum = [[0.0f32; 3]; 12];
+            let mut sec_w = [0.0f32; 12];
+            let mut sec_peak_rgb = [[0.0f32; 3]; 12];
+            let mut sec_peak_luma = [0.0f32; 12];
+            let mut sec_lit = [0usize; 12];
+            let mut sec_total = [0usize; 12];
+
+            let mut dom_sum = [0.0f32; 3];
+            let mut dom_w = 0.0f32;
+            let mut luma_sum = 0.0f32;
+            let mut pixel_count = 0usize;
+            let mut peak_luma = 0.0f32;
+
+            for (r, row) in grid.iter().enumerate() {
+                for (c, &px) in row.iter().enumerate() {
+                    if LED_MAP[r][c] == 0 {
+                        continue;
+                    }
+                    let (nx, ny) = physical_led_norm(c, r);
+                    let (ux, uy) = rotate_to_upright(nx, ny, rotation_deg, flip_h);
+                    let ang = uy.atan2(ux).rem_euclid(std::f32::consts::TAU);
+                    let sec = ((ang / std::f32::consts::TAU) * 12.0).floor() as usize % 12;
+
+                    let rf = px[0] as f32 / 255.0;
+                    let gf = px[1] as f32 / 255.0;
+                    let bf = px[2] as f32 / 255.0;
+                    let max_c = rf.max(gf).max(bf);
+                    let min_c = rf.min(gf).min(bf);
+                    let sat = (max_c - min_c) / max_c.max(1e-4);
+                    let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+
+                    let w = 0.08 + luma * (0.65 + 1.35 * sat);
+                    sec_sum[sec][0] += rf * w;
+                    sec_sum[sec][1] += gf * w;
+                    sec_sum[sec][2] += bf * w;
+                    sec_w[sec] += w;
+                    sec_total[sec] += 1;
+                    if luma > 0.08 {
+                        sec_lit[sec] += 1;
+                    }
+                    if luma > sec_peak_luma[sec] {
+                        sec_peak_luma[sec] = luma;
+                        sec_peak_rgb[sec] = [rf, gf, bf];
+                    }
+
+                    let dw = luma * (0.35 + 2.2 * sat);
+                    dom_sum[0] += rf * dw;
+                    dom_sum[1] += gf * dw;
+                    dom_sum[2] += bf * dw;
+                    dom_w += dw;
+
+                    luma_sum += luma;
+                    pixel_count += 1;
+                    if luma > peak_luma {
+                        peak_luma = luma;
+                    }
+                }
+            }
+
+            for s in 0..12 {
+                if sec_lit[s] == 0 {
+                    target_sectors[s] = [0.0; 3];
+                } else {
+                    let inv = 1.0 / sec_w[s].max(1e-4);
+                    let avg = [sec_sum[s][0] * inv, sec_sum[s][1] * inv, sec_sum[s][2] * inv];
+                    let density = ((sec_lit[s] as f32 / sec_total[s].max(1) as f32) * 4.5).clamp(0.0, 1.0);
+                    let peak_scaled = [
+                        sec_peak_rgb[s][0] * density,
+                        sec_peak_rgb[s][1] * density,
+                        sec_peak_rgb[s][2] * density,
+                    ];
+                    target_sectors[s] = lerp_rgb(avg, peak_scaled, 0.48);
+                }
+            }
+
+            if dom_w > 1e-4 {
+                let raw = [dom_sum[0] / dom_w, dom_sum[1] / dom_w, dom_sum[2] / dom_w];
+                let raw_peak = raw[0].max(raw[1]).max(raw[2]).max(1e-4);
+                let scale = peak_luma.min(1.0) / raw_peak;
+                target_dom = [
+                    (raw[0] * scale).clamp(0.0, 1.0),
+                    (raw[1] * scale).clamp(0.0, 1.0),
+                    (raw[2] * scale).clamp(0.0, 1.0),
+                ];
+            }
+            if pixel_count > 0 {
+                target_mean_luma = (luma_sum / pixel_count as f32).clamp(0.0, 1.0);
+            }
+            target_energy = (target_mean_luma * 1.45 + peak_luma * 0.55).clamp(0.0, 1.0);
+        }
+
+        let env_step = |cur: f32, tgt: f32| -> f32 {
+            if !self.initialized {
+                tgt
+            } else {
+                let a = if tgt > cur {
+                    (base_alpha * 2.2).min(0.95)
+                } else {
+                    base_alpha * 0.72
+                };
+                cur + (tgt - cur) * a
+            }
+        };
+
+        for s in 0..12 {
+            for ch in 0..3 {
+                self.sectors[s][ch] = env_step(self.sectors[s][ch], target_sectors[s][ch]);
+            }
+        }
+        for ch in 0..3 {
+            self.dom_rgb[ch] = env_step(self.dom_rgb[ch], target_dom[ch]);
+        }
+        self.mean_luma = env_step(self.mean_luma, target_mean_luma);
+        self.energy = env_step(self.energy, target_energy);
+        self.initialized = true;
+
+        let (dh, ds, dv) = rgb_to_hsv(self.dom_rgb[0], self.dom_rgb[1], self.dom_rgb[2]);
+        let (comp_h, comp_s) = if ds < 0.16 {
+            (0.57, 0.68)
+        } else {
+            let shift = if style == AuraRyuoStyle::Complementary {
+                0.50
+            } else {
+                0.44
+            };
+            ((dh + shift).rem_euclid(1.0), ds.max(0.72).min(1.0))
+        };
+        let comp_v = dv.max(self.energy * 0.85).clamp(0.0, 1.0);
+        let comp_rgb = hsv_to_rgb_f32(comp_h, comp_s, comp_v);
+
+        let flash_boost = ((self.mean_luma - 0.38) / 0.45).clamp(0.0, 1.0);
+        let drift = match speed {
+            AuraSpeed::Slow => 0.45,
+            AuraSpeed::Normal => 0.95,
+            AuraSpeed::Fast => 1.85,
+        };
+
+        (0..led_count)
+            .map(|i| {
+                let pos = (i as f32 / 12.0) * 12.0;
+                let s0 = (pos.floor() as usize) % 12;
+                let s1 = (s0 + 1) % 12;
+                let frac = pos.fract();
+                let sec_rgb = lerp_rgb(self.sectors[s0], self.sectors[s1], frac);
+                let phase = (i as f32 / 12.0) * std::f32::consts::TAU;
+
+                let rgb = match style {
+                    AuraRyuoStyle::Harmony => {
+                        let wave = (0.5 + 0.5 * (phase - t_secs * drift).sin()).powf(1.6);
+                        let sec_luma = sec_rgb[0].max(sec_rgb[1]).max(sec_rgb[2]);
+                        let comp_mix =
+                            (wave * (0.58 - 0.34 * sec_luma)).clamp(0.08, 0.58) * (1.0 - flash_boost * 0.75);
+                        let floor = [
+                            sec_rgb[0].max(self.dom_rgb[0] * 0.15),
+                            sec_rgb[1].max(self.dom_rgb[1] * 0.15),
+                            sec_rgb[2].max(self.dom_rgb[2] * 0.15),
+                        ];
+                        let mixed = lerp_rgb(floor, comp_rgb, comp_mix);
+                        let flash_col = [
+                            self.dom_rgb[0].max(0.85),
+                            self.dom_rgb[1].max(0.85),
+                            self.dom_rgb[2].max(0.95),
+                        ];
+                        lerp_rgb(mixed, flash_col, flash_boost * 0.55)
+                    }
+                    AuraRyuoStyle::SpatialRing => {
+                        let (sh, ss, sv) = rgb_to_hsv(sec_rgb[0], sec_rgb[1], sec_rgb[2]);
+                        let sat_sec = if sv > 0.02 {
+                            hsv_to_rgb_f32(sh, (ss * 1.15).min(1.0), sv)
+                        } else {
+                            sec_rgb
+                        };
+                        let base = if self.energy > 0.05 {
+                            [
+                                sat_sec[0].max(self.dom_rgb[0] * 0.16),
+                                sat_sec[1].max(self.dom_rgb[1] * 0.16),
+                                sat_sec[2].max(self.dom_rgb[2] * 0.16),
+                            ]
+                        } else {
+                            sat_sec
+                        };
+                        let flash_col = [
+                            self.dom_rgb[0].max(0.85),
+                            self.dom_rgb[1].max(0.85),
+                            self.dom_rgb[2].max(0.95),
+                        ];
+                        lerp_rgb(base, flash_col, flash_boost * 0.45)
+                    }
+                    AuraRyuoStyle::Complementary => {
+                        let (sh, ss, sv) = rgb_to_hsv(sec_rgb[0], sec_rgb[1], sec_rgb[2]);
+                        let (ch, cs) = if ss < 0.16 {
+                            (comp_h, comp_s)
+                        } else {
+                            ((sh + 0.50).rem_euclid(1.0), ss.max(0.75).min(1.0))
+                        };
+                        let cv = sv.max(self.energy * 0.65).clamp(0.0, 1.0);
+                        let local_comp = hsv_to_rgb_f32(ch, cs, cv);
+                        let wave = 0.15 + 0.14 * (phase - t_secs * drift).sin();
+                        let mixed = lerp_rgb(local_comp, comp_rgb, wave.clamp(0.05, 0.32));
+                        let flash_col = [
+                            self.dom_rgb[0].max(0.85),
+                            self.dom_rgb[1].max(0.85),
+                            self.dom_rgb[2].max(0.95),
+                        ];
+                        lerp_rgb(mixed, flash_col, flash_boost * 0.55)
+                    }
+                };
+
+                [
+                    (rgb[0] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
+                    (rgb[1] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
+                    (rgb[2] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
+                ]
+            })
+            .collect()
     }
 }
 
@@ -800,5 +1125,149 @@ mod tests {
 
         let rb = render_aura_frame(AuraMode::Rainbow, AuraSpeed::Normal, [255, 255, 255], 100, 0.5, 16);
         assert_ne!(rb[0], rb[8], "Rainbow mode should vary hue across LEDs");
+    }
+
+    #[test]
+    fn ryuo_sync_matches_spatial_colors_and_complements_dynamically() {
+        let mut warm_grid = [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];
+        for r in 0..MATRIX_ROWS {
+            for c in 0..MATRIX_COLS {
+                if LED_MAP[r][c] > 0 {
+                    warm_grid[r][c] = [255, 80, 10];
+                }
+            }
+        }
+
+        let mut spatial = RyuoAuraSyncState::new();
+        let sp = spatial.render_frame(
+            &warm_grid,
+            225,
+            false,
+            true,
+            AuraRyuoStyle::SpatialRing,
+            AuraSpeed::Normal,
+            100,
+            0.5,
+            16,
+        );
+        assert!(
+            sp.iter().all(|p| p[0] > p[2].saturating_add(60)),
+            "SpatialRing should mirror warm orange-red RYUO colors: {:?}",
+            &sp[..4]
+        );
+
+        let mut comp = RyuoAuraSyncState::new();
+        let cp = comp.render_frame(
+            &warm_grid,
+            225,
+            false,
+            true,
+            AuraRyuoStyle::Complementary,
+            AuraSpeed::Normal,
+            100,
+            0.5,
+            16,
+        );
+        assert!(
+            cp.iter().all(|p| p[2] > p[0].saturating_add(40)),
+            "Complementary should shift warm orange-red to cool cyan-blue: {:?}",
+            &cp[..4]
+        );
+
+        let mut harmony = RyuoAuraSyncState::new();
+        let hm_full = harmony.render_frame(
+            &warm_grid,
+            225,
+            false,
+            true,
+            AuraRyuoStyle::Harmony,
+            AuraSpeed::Normal,
+            100,
+            0.4,
+            16,
+        );
+        let hm_dim = harmony.render_frame(
+            &warm_grid,
+            225,
+            false,
+            true,
+            AuraRyuoStyle::Harmony,
+            AuraSpeed::Normal,
+            50,
+            0.4,
+            16,
+        );
+        let hm_zero = harmony.render_frame(
+            &warm_grid,
+            225,
+            false,
+            true,
+            AuraRyuoStyle::Harmony,
+            AuraSpeed::Normal,
+            0,
+            0.4,
+            16,
+        );
+        assert!(hm_zero.iter().all(|&p| p == [0, 0, 0]));
+        let peak_full = hm_full.iter().flatten().copied().max().unwrap_or(0);
+        let peak_dim = hm_dim.iter().flatten().copied().max().unwrap_or(0);
+        assert!(peak_dim < peak_full && peak_full > 150);
+
+        // Full-screen white lightning flash should drive bright synchronized fan flash
+        let mut flash_grid = [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];
+        for r in 0..MATRIX_ROWS {
+            for c in 0..MATRIX_COLS {
+                if LED_MAP[r][c] > 0 {
+                    flash_grid[r][c] = [255, 255, 255];
+                }
+            }
+        }
+        let fl = harmony.render_frame(
+            &flash_grid,
+            225,
+            false,
+            true,
+            AuraRyuoStyle::Harmony,
+            AuraSpeed::Fast,
+            100,
+            1.0,
+            16,
+        );
+        assert!(
+            fl.iter().all(|p| p[0].max(p[1]).max(p[2]) > 140),
+            "Full-screen lightning flash should illuminate all fan LEDs: {:?}",
+            &fl[..4]
+        );
+
+        // Turning matrix off should decay brightness cleanly
+        for step in 0..10 {
+            let _ = harmony.render_frame(
+                &flash_grid,
+                225,
+                false,
+                false,
+                AuraRyuoStyle::Harmony,
+                AuraSpeed::Fast,
+                100,
+                1.2 + step as f32 * 0.05,
+                16,
+            );
+        }
+        let decayed = harmony.render_frame(
+            &flash_grid,
+            225,
+            false,
+            false,
+            AuraRyuoStyle::Harmony,
+            AuraSpeed::Fast,
+            100,
+            2.0,
+            16,
+        );
+        let peak_decayed = decayed.iter().flatten().copied().max().unwrap_or(255);
+        assert!(
+            peak_decayed < 30,
+            "Turning RYUO matrix off should fade synced LEDs dark: peak={peak_decayed}"
+        );
     }
 }

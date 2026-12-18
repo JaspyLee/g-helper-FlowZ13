@@ -1,6 +1,6 @@
 use crate::config::{
-    AuraMode, AuraSpeed, CalibrationPattern, FirePalette, MatrixMode, MatrixTelemetrySource,
-    OsBackdropMode, PerformanceMode, TvWakeMethod,
+    AuraMode, AuraRyuoStyle, AuraSpeed, CalibrationPattern, FirePalette, MatrixMode,
+    MatrixTelemetrySource, OsBackdropMode, PerformanceMode, TvWakeMethod,
 };
 use crate::controller::{Controller, UiSignal};
 use crate::hardware::controllers::{
@@ -881,7 +881,7 @@ impl GHelperApp {
                             .unwrap_or(0);
                         let m_labels: Vec<&str> =
                             AuraMode::ALL.iter().map(|m| m.label()).collect();
-                        if ComboBox::new(&mut m_idx, &m_labels).width(126.0).show(ui) {
+                        if ComboBox::new(&mut m_idx, &m_labels).width(134.0).show(ui) {
                             cfg.aura_mode = AuraMode::ALL[m_idx];
                             aura_dirty = true;
                         }
@@ -897,12 +897,43 @@ impl GHelperApp {
                             aura_dirty = true;
                         }
 
-                        let mut col = rgb_to_color(cfg.aura_color);
-                        if ui.color_picker(&mut col).changed() {
-                            cfg.aura_color = color_to_rgb(col);
-                            aura_dirty = true;
+                        if cfg.aura_mode != AuraMode::RyuoSync {
+                            let mut col = rgb_to_color(cfg.aura_color);
+                            if ui.color_picker(&mut col).changed() {
+                                cfg.aura_color = color_to_rgb(col);
+                                aura_dirty = true;
+                            }
                         }
                     });
+
+                    if cfg.aura_mode == AuraMode::RyuoSync {
+                        ui.horizontal(|ui| {
+                            let mut r_idx = AuraRyuoStyle::ALL
+                                .iter()
+                                .position(|&r| r == cfg.aura_ryuo_style)
+                                .unwrap_or(0);
+                            let r_labels: Vec<&str> =
+                                AuraRyuoStyle::ALL.iter().map(|r| r.label()).collect();
+                            if ComboBox::new(&mut r_idx, &r_labels).width(154.0).show(ui) {
+                                cfg.aura_ryuo_style = AuraRyuoStyle::ALL[r_idx];
+                                aura_dirty = true;
+                            }
+                            let sync_msg = if cfg.matrix.enabled && cfg.matrix.mode != MatrixMode::Off {
+                                format!("Synced: {}", cfg.matrix.mode.label())
+                            } else {
+                                "RYUO display Off".to_string()
+                            };
+                            ui.styled_text(
+                                &sync_msg,
+                                TextStyle::new(ui.ctx.theme.caption_size),
+                                if cfg.matrix.enabled && cfg.matrix.mode != MatrixMode::Off {
+                                    ROG_CYAN
+                                } else {
+                                    ROG_AMBER
+                                },
+                            );
+                        });
+                    }
 
                     if labeled_slider_u8(
                         ui,
@@ -922,6 +953,7 @@ impl GHelperApp {
                             c.aura_mode = cfg.aura_mode;
                             c.aura_speed = cfg.aura_speed;
                             c.aura_color = cfg.aura_color;
+                            c.aura_ryuo_style = cfg.aura_ryuo_style;
                             c.aura_brightness_pct = cfg.aura_brightness_pct;
                             let _ = c.save();
                         }

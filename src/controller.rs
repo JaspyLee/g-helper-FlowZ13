@@ -1,5 +1,7 @@
 use crate::config::{AppConfig, AuraMode, FanCurve, MatrixMode, OsBackdropMode, PerformanceMode};
-use crate::hardware::aura::{render_aura_frame, AuraControl, AURA_DIRECT_LEDS_PER_CH};
+use crate::hardware::aura::{
+    render_aura_frame, AuraControl, RyuoAuraSyncState, AURA_DIRECT_LEDS_PER_CH,
+};
 use crate::hardware::controllers::{self, ControllerKind, ControllerRoster};
 use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::gpu::GpuControl;
@@ -446,7 +448,7 @@ impl Controller {
             })
             .ok();
 
-        // 5. Aura Direct Mode Animator (20 FPS software effects + true per-LED brightness)
+        // 5. Aura Direct Mode Animator (20-25 FPS software effects + true per-LED brightness)
         let ctrl_aura = Arc::clone(self);
         let stop_aura = Arc::clone(&self.stop);
         std::thread::Builder::new()
@@ -454,9 +456,20 @@ impl Controller {
             .spawn(move || {
                 let start = Instant::now();
                 let mut last_static: Option<(AuraMode, [u8; 3], u8)> = None;
+                let mut ryuo_sync = RyuoAuraSyncState::new();
 
                 while !stop_aura.load(Ordering::Relaxed) {
-                    let (wdl, mode, speed, color, brightness) = {
+                    let (
+                        wdl,
+                        mode,
+                        speed,
+                        color,
+                        brightness,
+                        ryuo_style,
+                        matrix_active,
+                        matrix_rot,
+                        matrix_flip,
+                    ) = {
                         let c = ctrl_aura.config.lock();
                         (
                             c.windows_dynamic_lighting,
@@ -464,6 +477,10 @@ impl Controller {
                             c.aura_speed,
                             c.aura_color,
                             c.aura_brightness_pct,
+                            c.aura_ryuo_style,
+                            c.matrix.enabled && c.matrix.mode != MatrixMode::Off,
+                            c.matrix.rotation_deg,
+                            c.matrix.flip_h,
                         )
                     };
 
@@ -483,6 +500,25 @@ impl Controller {
                             last_static = Some((AuraMode::Static, color, brightness));
                         }
                         std::thread::sleep(Duration::from_millis(150));
+                    } else if mode == AuraMode::RyuoSync {
+                        last_static = None;
+                        let grid = ctrl_aura.matrix_preview.lock().grid;
+                        let leds = ryuo_sync.render_frame(
+                            &grid,
+                            matrix_rot,
+                            matrix_flip,
+                            matrix_active,
+                            ryuo_style,
+                            speed,
+                            brightness,
+                            start.elapsed().as_secs_f32(),
+                            AURA_DIRECT_LEDS_PER_CH,
+                        );
+                        if ctrl_aura.aura.send_direct_frame(&leds).is_ok() {
+                            std::thread::sleep(Duration::from_millis(40));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
                     } else {
                         last_static = None;
                         let leds = render_aura_frame(
@@ -1326,6 +1362,22 @@ impl Controller {
 
     pub fn apply_aura(&self) -> Result<(), String> {
         let cfg = self.config.lock().clone();
+        if cfg.aura_mode == AuraMode::RyuoSync && cfg.aura_brightness_pct > 0 {
+            let grid = self.matrix_preview.lock().grid;
+            let mut sync = RyuoAuraSyncState::new();
+            let leds = sync.render_frame(
+                &grid,
+                cfg.matrix.rotation_deg,
+                cfg.matrix.flip_h,
+                cfg.matrix.enabled && cfg.matrix.mode != MatrixMode::Off,
+                cfg.aura_ryuo_style,
+                cfg.aura_speed,
+                cfg.aura_brightness_pct,
+                0.0,
+                AURA_DIRECT_LEDS_PER_CH,
+            );
+            return self.aura.send_direct_frame(&leds);
+        }
         self.aura.apply(
             cfg.aura_mode,
             cfg.aura_speed,

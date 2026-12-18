@@ -44,15 +44,17 @@ pub enum AuraMode {
     ColorCycle = 4,
     Rainbow = 5,
     Strobe = 3,
+    RyuoSync = 6,
 }
 
 impl AuraMode {
-    pub const ALL: [AuraMode; 6] = [
+    pub const ALL: [AuraMode; 7] = [
         AuraMode::Static,
         AuraMode::Breathe,
         AuraMode::ColorCycle,
         AuraMode::Rainbow,
         AuraMode::Strobe,
+        AuraMode::RyuoSync,
         AuraMode::Off,
     ];
 
@@ -64,6 +66,7 @@ impl AuraMode {
             AuraMode::ColorCycle => "Color Cycle",
             AuraMode::Rainbow => "Rainbow",
             AuraMode::Strobe => "Strobe",
+            AuraMode::RyuoSync => "RYUO Sync",
         }
     }
 }
@@ -83,6 +86,29 @@ impl AuraSpeed {
             AuraSpeed::Slow => "Slow",
             AuraSpeed::Normal => "Normal",
             AuraSpeed::Fast => "Fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuraRyuoStyle {
+    Harmony,
+    SpatialRing,
+    Complementary,
+}
+
+impl AuraRyuoStyle {
+    pub const ALL: [AuraRyuoStyle; 3] = [
+        AuraRyuoStyle::Harmony,
+        AuraRyuoStyle::SpatialRing,
+        AuraRyuoStyle::Complementary,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AuraRyuoStyle::Harmony => "Match + Complement",
+            AuraRyuoStyle::SpatialRing => "Spatial Match",
+            AuraRyuoStyle::Complementary => "Complementary",
         }
     }
 }
@@ -591,6 +617,7 @@ pub struct AppConfig {
     pub aura_mode: AuraMode,
     pub aura_speed: AuraSpeed,
     pub aura_color: [u8; 3],
+    pub aura_ryuo_style: AuraRyuoStyle,
     pub windows_dynamic_lighting: bool,
 
     // ROG RYUO III 22x16 Front-Panel Pixel Matrix (0B05:1A51)
@@ -637,6 +664,7 @@ impl Default for AppConfig {
             aura_mode: AuraMode::Static,
             aura_speed: AuraSpeed::Normal,
             aura_color: [235, 38, 60], // ROG crimson
+            aura_ryuo_style: AuraRyuoStyle::Harmony,
             windows_dynamic_lighting: false,
             matrix: MatrixConfig::default(),
             disable_aspm: false,
