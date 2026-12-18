@@ -455,7 +455,7 @@ impl Controller {
             .name("aura-worker".into())
             .spawn(move || {
                 let start = Instant::now();
-                let mut last_static: Option<(AuraMode, [u8; 3], u8)> = None;
+                let mut last_static: Option<(AuraMode, [u8; 3], u8, u8)> = None;
                 let mut ryuo_sync = RyuoAuraSyncState::new();
 
                 while !stop_aura.load(Ordering::Relaxed) {
@@ -465,6 +465,7 @@ impl Controller {
                         speed,
                         color,
                         brightness,
+                        saturation,
                         ryuo_style,
                         matrix_active,
                         matrix_rot,
@@ -477,6 +478,7 @@ impl Controller {
                             c.aura_speed,
                             c.aura_color,
                             c.aura_brightness_pct,
+                            c.aura_saturation_pct,
                             c.aura_ryuo_style,
                             c.matrix.enabled && c.matrix.mode != MatrixMode::Off,
                             c.matrix.rotation_deg,
@@ -489,15 +491,17 @@ impl Controller {
                         last_static = None;
                         std::thread::sleep(Duration::from_millis(250));
                     } else if mode == AuraMode::Off || brightness == 0 {
-                        if last_static != Some((AuraMode::Off, [0; 3], 0)) {
-                            let _ = ctrl_aura.aura.apply(AuraMode::Off, speed, color, 0);
-                            last_static = Some((AuraMode::Off, [0; 3], 0));
+                        if last_static != Some((AuraMode::Off, [0; 3], 0, 0)) {
+                            let _ = ctrl_aura.aura.apply(AuraMode::Off, speed, color, 0, saturation);
+                            last_static = Some((AuraMode::Off, [0; 3], 0, 0));
                         }
                         std::thread::sleep(Duration::from_millis(200));
                     } else if mode == AuraMode::Static {
-                        if last_static != Some((AuraMode::Static, color, brightness)) {
-                            let _ = ctrl_aura.aura.apply(AuraMode::Static, speed, color, brightness);
-                            last_static = Some((AuraMode::Static, color, brightness));
+                        if last_static != Some((AuraMode::Static, color, brightness, saturation)) {
+                            let _ = ctrl_aura
+                                .aura
+                                .apply(AuraMode::Static, speed, color, brightness, saturation);
+                            last_static = Some((AuraMode::Static, color, brightness, saturation));
                         }
                         std::thread::sleep(Duration::from_millis(150));
                     } else if mode == AuraMode::RyuoSync {
@@ -511,6 +515,7 @@ impl Controller {
                             ryuo_style,
                             speed,
                             brightness,
+                            saturation,
                             start.elapsed().as_secs_f32(),
                             AURA_DIRECT_LEDS_PER_CH,
                         );
@@ -526,6 +531,7 @@ impl Controller {
                             speed,
                             color,
                             brightness,
+                            saturation,
                             start.elapsed().as_secs_f32(),
                             AURA_DIRECT_LEDS_PER_CH,
                         );
@@ -1373,6 +1379,7 @@ impl Controller {
                 cfg.aura_ryuo_style,
                 cfg.aura_speed,
                 cfg.aura_brightness_pct,
+                cfg.aura_saturation_pct,
                 0.0,
                 AURA_DIRECT_LEDS_PER_CH,
             );
@@ -1383,6 +1390,7 @@ impl Controller {
             cfg.aura_speed,
             cfg.aura_color,
             cfg.aura_brightness_pct,
+            cfg.aura_saturation_pct,
         )
     }
 

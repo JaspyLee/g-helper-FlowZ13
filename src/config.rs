@@ -614,6 +614,7 @@ pub struct AppConfig {
 
     // Motherboard Aura RGB (0B05:19AF) & Windows Dynamic Lighting
     pub aura_brightness_pct: u8, // 0..=100
+    pub aura_saturation_pct: u8, // 0..=200
     pub aura_mode: AuraMode,
     pub aura_speed: AuraSpeed,
     pub aura_color: [u8; 3],
@@ -661,6 +662,7 @@ impl Default for AppConfig {
             active_mode: PerformanceMode::Balanced,
             profiles,
             aura_brightness_pct: 80,
+            aura_saturation_pct: 145,
             aura_mode: AuraMode::Static,
             aura_speed: AuraSpeed::Normal,
             aura_color: [235, 38, 60], // ROG crimson
@@ -738,6 +740,7 @@ impl AppConfig {
                 .or_insert_with(|| ModeProfile::default_for(mode));
         }
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
+        self.aura_saturation_pct = self.aura_saturation_pct.min(200);
         self.matrix.rotation_deg = self.matrix.rotation_deg.rem_euclid(360);
         self.matrix.calibrated_rotation_deg = self.matrix.calibrated_rotation_deg.rem_euclid(360);
         self.matrix.brightness_pct = self.matrix.brightness_pct.min(150);

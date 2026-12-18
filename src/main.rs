@@ -234,6 +234,7 @@ fn run_aura_test() {
         cfg.aura_speed,
         cfg.aura_color,
         cfg.aura_brightness_pct,
+        cfg.aura_saturation_pct,
     ) {
         Ok(()) => {
             let msg = format!(

@@ -947,6 +947,18 @@ impl GHelperApp {
                         aura_dirty = true;
                     }
 
+                    if labeled_slider_u8(
+                        ui,
+                        "Saturation",
+                        &mut cfg.aura_saturation_pct,
+                        0..=200,
+                        "%",
+                    )
+                    .changed()
+                    {
+                        aura_dirty = true;
+                    }
+
                     if aura_dirty {
                         {
                             let mut c = self.ctrl.config.lock();
@@ -955,6 +967,7 @@ impl GHelperApp {
                             c.aura_color = cfg.aura_color;
                             c.aura_ryuo_style = cfg.aura_ryuo_style;
                             c.aura_brightness_pct = cfg.aura_brightness_pct;
+                            c.aura_saturation_pct = cfg.aura_saturation_pct;
                             let _ = c.save();
                         }
                         if cfg.aura_mode == AuraMode::Off

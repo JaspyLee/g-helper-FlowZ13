@@ -422,6 +422,7 @@ impl AuraControl {
         speed: AuraSpeed,
         color: [u8; 3],
         brightness_pct: u8,
+        saturation_pct: u8,
     ) -> Result<(), String> {
         let Some(ref ep) = self.endpoint else {
             return Err("Aura USB HID (0B05:19AF) not connected".into());
@@ -448,6 +449,7 @@ impl AuraControl {
                 speed,
                 color,
                 brightness_pct,
+                saturation_pct,
                 0.0,
                 AURA_DIRECT_LEDS_PER_CH,
             );
@@ -455,9 +457,10 @@ impl AuraControl {
         }
 
         crate::log_info!(
-            "Aura 0B05:19AF -> {} ({}%) RGB({},{},{}) ch=0..={}",
+            "Aura 0B05:19AF -> {} ({}% sat={}% ) RGB({},{},{}) ch=0..={}",
             mode.label(),
             brightness_pct,
+            saturation_pct,
             color[0],
             color[1],
             color[2],
@@ -631,34 +634,71 @@ pub fn build_aura_direct_frame_packets(argb_channels: u8, leds: &[[u8; 3]]) -> V
     out
 }
 
-fn hsv_to_rgb_u8(h: f32, s: f32, v: f32) -> [u8; 3] {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor() as i32;
-    let f = h - i as f32;
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - f * s);
-    let t = v * (1.0 - (1.0 - f) * s);
-    let (r, g, b) = match i.rem_euclid(6) {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
+/// Intensifies (`101..=200%`) or attenuates (`0..=100%`) LED color saturation while
+/// keeping pure achromatic white untouched and preserving peak channel luminance.
+pub fn boost_aura_saturation(rgb: [f32; 3], saturation_pct: u8) -> [f32; 3] {
+    let (h, s, v) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+    if v <= 1e-4 {
+        return [0.0, 0.0, 0.0];
+    }
+    if saturation_pct <= 100 {
+        let new_s = (s * (saturation_pct as f32 / 100.0)).clamp(0.0, 1.0);
+        return hsv_to_rgb_f32(h, new_s, v);
+    }
+    let over = (saturation_pct.min(200) - 100) as f32 / 100.0;
+    let new_s = if s > 1e-3 {
+        s.powf(1.0 / (1.0 + over * 2.4)).clamp(0.0, 1.0)
+    } else {
+        0.0
     };
+    let c = hsv_to_rgb_f32(h, new_s, v);
+    let gamma = 1.0 + over * 1.15;
     [
-        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((c[0] / v).powf(gamma) * v).clamp(0.0, 1.0),
+        ((c[1] / v).powf(gamma) * v).clamp(0.0, 1.0),
+        ((c[2] / v).powf(gamma) * v).clamp(0.0, 1.0),
     ]
 }
 
-/// Renders a brightness-scaled `[R, G, B]` LED frame for software-driven Aura Direct Mode.
+fn lerp_hsv_vibrant(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let (ha, sa, va) = rgb_to_hsv(a[0], a[1], a[2]);
+    let (hb, sb, vb) = rgb_to_hsv(b[0], b[1], b[2]);
+    let mut dh = hb - ha;
+    if dh > 0.5 {
+        dh -= 1.0;
+    } else if dh < -0.5 {
+        dh += 1.0;
+    }
+    let h = if sa < 0.05 {
+        hb
+    } else if sb < 0.05 {
+        ha
+    } else {
+        (ha + dh * t).rem_euclid(1.0)
+    };
+    let s = (sa.max(sb) * 0.65 + (sa + (sb - sa) * t) * 0.35).clamp(0.0, 1.0);
+    let v = (va + (vb - va) * t).clamp(0.0, 1.0);
+    hsv_to_rgb_f32(h, s, v)
+}
+
+#[inline]
+fn quantize_led(rgb: [f32; 3], bright: f32, saturation_pct: u8) -> [u8; 3] {
+    let sat = boost_aura_saturation(rgb, saturation_pct);
+    [
+        (sat[0] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
+        (sat[1] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
+        (sat[2] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
+    ]
+}
+
+/// Renders a brightness- and saturation-scaled `[R, G, B]` LED frame for Aura Direct Mode.
 pub fn render_aura_frame(
     mode: AuraMode,
     speed: AuraSpeed,
     color: [u8; 3],
     brightness_pct: u8,
+    saturation_pct: u8,
     t_secs: f32,
     led_count: usize,
 ) -> Vec<[u8; 3]> {
@@ -671,25 +711,24 @@ pub fn render_aura_frame(
         AuraSpeed::Normal => 1.0,
         AuraSpeed::Fast => 2.1,
     };
-    let scale_color = |k: f32| -> [u8; 3] {
-        let m = (k * bright).clamp(0.0, 1.0);
-        [
-            ((color[0] as f32) * m).round() as u8,
-            ((color[1] as f32) * m).round() as u8,
-            ((color[2] as f32) * m).round() as u8,
-        ]
-    };
+    let base_rgb = [
+        color[0] as f32 / 255.0,
+        color[1] as f32 / 255.0,
+        color[2] as f32 / 255.0,
+    ];
 
     match mode {
         AuraMode::Off => vec![[0, 0, 0]; led_count],
-        AuraMode::Static => vec![scale_color(1.0); led_count],
+        AuraMode::Static | AuraMode::RyuoSync => {
+            vec![quantize_led(base_rgb, bright, saturation_pct); led_count]
+        }
         AuraMode::Breathe => {
             let k = 0.06 + 0.94 * (0.5 - 0.5 * (t_secs * spd * 1.4).cos());
-            vec![scale_color(k); led_count]
+            vec![quantize_led(base_rgb, bright * k, saturation_pct); led_count]
         }
         AuraMode::Strobe => {
             let c = if (t_secs * spd * 3.5).fract() < 0.35 {
-                scale_color(1.0)
+                quantize_led(base_rgb, bright, saturation_pct)
             } else {
                 [0, 0, 0]
             };
@@ -697,15 +736,16 @@ pub fn render_aura_frame(
         }
         AuraMode::ColorCycle => {
             let hue = (t_secs * spd * 0.14).rem_euclid(1.0);
-            vec![hsv_to_rgb_u8(hue, 1.0, bright); led_count]
+            let c = hsv_to_rgb_f32(hue, 1.0, 1.0);
+            vec![quantize_led(c, bright, saturation_pct); led_count]
         }
         AuraMode::Rainbow => (0..led_count)
             .map(|i| {
                 let hue = (i as f32 / 16.0 - t_secs * spd * 0.45).rem_euclid(1.0);
-                hsv_to_rgb_u8(hue, 1.0, bright)
+                let c = hsv_to_rgb_f32(hue, 1.0, 1.0);
+                quantize_led(c, bright, saturation_pct)
             })
             .collect(),
-        AuraMode::RyuoSync => vec![scale_color(1.0); led_count],
     }
 }
 
@@ -791,6 +831,7 @@ impl RyuoAuraSyncState {
         style: AuraRyuoStyle,
         speed: AuraSpeed,
         brightness_pct: u8,
+        saturation_pct: u8,
         t_secs: f32,
         led_count: usize,
     ) -> Vec<[u8; 3]> {
@@ -842,7 +883,7 @@ impl RyuoAuraSyncState {
                     let sat = (max_c - min_c) / max_c.max(1e-4);
                     let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
 
-                    let w = 0.08 + luma * (0.65 + 1.35 * sat);
+                    let w = 0.01 + luma * (0.45 + 2.4 * sat);
                     sec_sum[sec][0] += rf * w;
                     sec_sum[sec][1] += gf * w;
                     sec_sum[sec][2] += bf * w;
@@ -929,14 +970,14 @@ impl RyuoAuraSyncState {
 
         let (dh, ds, dv) = rgb_to_hsv(self.dom_rgb[0], self.dom_rgb[1], self.dom_rgb[2]);
         let (comp_h, comp_s) = if ds < 0.16 {
-            (0.57, 0.68)
+            (0.57, 0.85)
         } else {
             let shift = if style == AuraRyuoStyle::Complementary {
                 0.50
             } else {
                 0.44
             };
-            ((dh + shift).rem_euclid(1.0), ds.max(0.72).min(1.0))
+            ((dh + shift).rem_euclid(1.0), ds.max(0.88).min(1.0))
         };
         let comp_v = dv.max(self.energy * 0.85).clamp(0.0, 1.0);
         let comp_rgb = hsv_to_rgb_f32(comp_h, comp_s, comp_v);
@@ -954,21 +995,26 @@ impl RyuoAuraSyncState {
                 let s0 = (pos.floor() as usize) % 12;
                 let s1 = (s0 + 1) % 12;
                 let frac = pos.fract();
-                let sec_rgb = lerp_rgb(self.sectors[s0], self.sectors[s1], frac);
+                let raw_sec = lerp_rgb(self.sectors[s0], self.sectors[s1], frac);
+                let (sh, ss, sv) = rgb_to_hsv(raw_sec[0], raw_sec[1], raw_sec[2]);
+                let sec_rgb = if sv > 0.02 {
+                    hsv_to_rgb_f32(sh, (ss * 1.15).min(1.0), sv.powf(0.80))
+                } else {
+                    raw_sec
+                };
                 let phase = (i as f32 / 12.0) * std::f32::consts::TAU;
 
                 let rgb = match style {
                     AuraRyuoStyle::Harmony => {
-                        let wave = (0.5 + 0.5 * (phase - t_secs * drift).sin()).powf(1.6);
-                        let sec_luma = sec_rgb[0].max(sec_rgb[1]).max(sec_rgb[2]);
-                        let comp_mix =
-                            (wave * (0.58 - 0.34 * sec_luma)).clamp(0.08, 0.58) * (1.0 - flash_boost * 0.75);
+                        let wave = 0.5 + 0.5 * (phase - t_secs * drift).sin();
+                        let accent_w = ((wave - 0.56) / 0.20).clamp(0.0, 1.0)
+                            * (1.0 - flash_boost * 0.80);
                         let floor = [
-                            sec_rgb[0].max(self.dom_rgb[0] * 0.15),
-                            sec_rgb[1].max(self.dom_rgb[1] * 0.15),
-                            sec_rgb[2].max(self.dom_rgb[2] * 0.15),
+                            sec_rgb[0].max(self.dom_rgb[0] * 0.18),
+                            sec_rgb[1].max(self.dom_rgb[1] * 0.18),
+                            sec_rgb[2].max(self.dom_rgb[2] * 0.18),
                         ];
-                        let mixed = lerp_rgb(floor, comp_rgb, comp_mix);
+                        let mixed = lerp_hsv_vibrant(floor, comp_rgb, accent_w);
                         let flash_col = [
                             self.dom_rgb[0].max(0.85),
                             self.dom_rgb[1].max(0.85),
@@ -977,17 +1023,16 @@ impl RyuoAuraSyncState {
                         lerp_rgb(mixed, flash_col, flash_boost * 0.55)
                     }
                     AuraRyuoStyle::SpatialRing => {
-                        let (sh, ss, sv) = rgb_to_hsv(sec_rgb[0], sec_rgb[1], sec_rgb[2]);
                         let sat_sec = if sv > 0.02 {
-                            hsv_to_rgb_f32(sh, (ss * 1.15).min(1.0), sv)
+                            hsv_to_rgb_f32(sh, (ss * 1.25).min(1.0), sv.powf(0.82))
                         } else {
                             sec_rgb
                         };
                         let base = if self.energy > 0.05 {
                             [
-                                sat_sec[0].max(self.dom_rgb[0] * 0.16),
-                                sat_sec[1].max(self.dom_rgb[1] * 0.16),
-                                sat_sec[2].max(self.dom_rgb[2] * 0.16),
+                                sat_sec[0].max(self.dom_rgb[0] * 0.18),
+                                sat_sec[1].max(self.dom_rgb[1] * 0.18),
+                                sat_sec[2].max(self.dom_rgb[2] * 0.18),
                             ]
                         } else {
                             sat_sec
@@ -1000,16 +1045,15 @@ impl RyuoAuraSyncState {
                         lerp_rgb(base, flash_col, flash_boost * 0.45)
                     }
                     AuraRyuoStyle::Complementary => {
-                        let (sh, ss, sv) = rgb_to_hsv(sec_rgb[0], sec_rgb[1], sec_rgb[2]);
                         let (ch, cs) = if ss < 0.16 {
                             (comp_h, comp_s)
                         } else {
-                            ((sh + 0.50).rem_euclid(1.0), ss.max(0.75).min(1.0))
+                            ((sh + 0.50).rem_euclid(1.0), ss.max(0.88).min(1.0))
                         };
-                        let cv = sv.max(self.energy * 0.65).clamp(0.0, 1.0);
+                        let cv = sv.max(self.energy * 0.68).clamp(0.0, 1.0);
                         let local_comp = hsv_to_rgb_f32(ch, cs, cv);
                         let wave = 0.15 + 0.14 * (phase - t_secs * drift).sin();
-                        let mixed = lerp_rgb(local_comp, comp_rgb, wave.clamp(0.05, 0.32));
+                        let mixed = lerp_hsv_vibrant(local_comp, comp_rgb, wave.clamp(0.05, 0.32));
                         let flash_col = [
                             self.dom_rgb[0].max(0.85),
                             self.dom_rgb[1].max(0.85),
@@ -1019,11 +1063,7 @@ impl RyuoAuraSyncState {
                     }
                 };
 
-                [
-                    (rgb[0] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
-                    (rgb[1] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
-                    (rgb[2] * bright * 255.0).clamp(0.0, 255.0).round() as u8,
-                ]
+                quantize_led(rgb, bright, saturation_pct)
             })
             .collect()
     }
@@ -1101,7 +1141,7 @@ mod tests {
     #[test]
     fn aura_render_frame_respects_brightness_across_all_modes() {
         for mode in AuraMode::ALL {
-            let off = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 0, 1.0, 16);
+            let off = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 0, 100, 1.0, 16);
             assert!(off.iter().all(|&p| p == [0, 0, 0]));
         }
 
@@ -1113,8 +1153,8 @@ mod tests {
             AuraMode::Strobe,
         ] {
             let t = if mode == AuraMode::Strobe { 0.05 } else { 0.75 };
-            let dim = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 50, t, 16);
-            let full = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 100, t, 16);
+            let dim = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 50, 100, t, 16);
+            let full = render_aura_frame(mode, AuraSpeed::Normal, [255, 180, 90], 100, 100, t, 16);
             let peak_dim = dim.iter().flatten().copied().max().unwrap_or(0);
             let peak_full = full.iter().flatten().copied().max().unwrap_or(0);
             assert!(
@@ -1123,8 +1163,30 @@ mod tests {
             );
         }
 
-        let rb = render_aura_frame(AuraMode::Rainbow, AuraSpeed::Normal, [255, 255, 255], 100, 0.5, 16);
+        let rb = render_aura_frame(AuraMode::Rainbow, AuraSpeed::Normal, [255, 255, 255], 100, 100, 0.5, 16);
         assert_ne!(rb[0], rb[8], "Rainbow mode should vary hue across LEDs");
+    }
+
+    #[test]
+    fn aura_saturation_slider_intensifies_chroma_and_preserves_white() {
+        let boosted = boost_aura_saturation([1.0, 0.55, 0.35], 180);
+        assert!((boosted[0] - 1.0).abs() < 1e-4);
+        assert!(boosted[1] < 0.38 && boosted[2] < 0.15, "boosted={boosted:?}");
+
+        let gray = boost_aura_saturation([1.0, 0.55, 0.35], 0);
+        assert!((gray[0] - gray[1]).abs() < 1e-4 && (gray[1] - gray[2]).abs() < 1e-4);
+
+        let white = boost_aura_saturation([1.0, 1.0, 1.0], 200);
+        assert!((white[0] - 1.0).abs() < 1e-4 && (white[1] - 1.0).abs() < 1e-4 && (white[2] - 1.0).abs() < 1e-4);
+
+        let base = render_aura_frame(AuraMode::Static, AuraSpeed::Normal, [255, 140, 100], 100, 100, 0.0, 16);
+        let vivid = render_aura_frame(AuraMode::Static, AuraSpeed::Normal, [255, 140, 100], 100, 180, 0.0, 16);
+        assert!(
+            vivid[0][0].saturating_sub(vivid[0][2]) > base[0][0].saturating_sub(base[0][2]),
+            "180% saturation should widen R-B chroma vs 100%: base={:?}, vivid={:?}",
+            base[0],
+            vivid[0]
+        );
     }
 
     #[test]
@@ -1147,6 +1209,7 @@ mod tests {
             AuraRyuoStyle::SpatialRing,
             AuraSpeed::Normal,
             100,
+            145,
             0.5,
             16,
         );
@@ -1165,6 +1228,7 @@ mod tests {
             AuraRyuoStyle::Complementary,
             AuraSpeed::Normal,
             100,
+            145,
             0.5,
             16,
         );
@@ -1183,6 +1247,7 @@ mod tests {
             AuraRyuoStyle::Harmony,
             AuraSpeed::Normal,
             100,
+            145,
             0.4,
             16,
         );
@@ -1194,6 +1259,7 @@ mod tests {
             AuraRyuoStyle::Harmony,
             AuraSpeed::Normal,
             50,
+            145,
             0.4,
             16,
         );
@@ -1205,6 +1271,7 @@ mod tests {
             AuraRyuoStyle::Harmony,
             AuraSpeed::Normal,
             0,
+            145,
             0.4,
             16,
         );
@@ -1230,6 +1297,7 @@ mod tests {
             AuraRyuoStyle::Harmony,
             AuraSpeed::Fast,
             100,
+            145,
             1.0,
             16,
         );
@@ -1249,6 +1317,7 @@ mod tests {
                 AuraRyuoStyle::Harmony,
                 AuraSpeed::Fast,
                 100,
+                145,
                 1.2 + step as f32 * 0.05,
                 16,
             );
@@ -1261,6 +1330,7 @@ mod tests {
             AuraRyuoStyle::Harmony,
             AuraSpeed::Fast,
             100,
+            145,
             2.0,
             16,
         );
