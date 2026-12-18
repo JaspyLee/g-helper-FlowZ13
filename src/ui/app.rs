@@ -2015,7 +2015,7 @@ impl GHelperApp {
                         }
                     }
 
-                    if labeled_slider_u8(ui, "Brightness", &mut m_cfg.brightness_pct, 0..=100, "%")
+                    if labeled_slider_u8(ui, "Brightness", &mut m_cfg.brightness_pct, 0..=150, "%")
                         .changed()
                     {
                         dirty = true;

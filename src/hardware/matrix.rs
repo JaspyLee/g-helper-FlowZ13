@@ -1312,7 +1312,6 @@ impl MatrixRenderer {
         }
 
         let t = self.start.elapsed().as_secs_f32() * (cfg.speed_pct as f32 / 100.0);
-        let brightness = (cfg.brightness_pct as f32 / 100.0).clamp(0.0, 1.0).powf(1.6);
         let p_col = rgb_u8_to_f32(cfg.color_primary);
         let s_col = rgb_u8_to_f32(cfg.color_secondary);
 
@@ -1417,11 +1416,7 @@ impl MatrixRenderer {
                     }),
                 };
 
-                grid[r][c] = [
-                    (rgb[0].clamp(0.0, 1.0) * brightness * 255.0).round() as u8,
-                    (rgb[1].clamp(0.0, 1.0) * brightness * 255.0).round() as u8,
-                    (rgb[2].clamp(0.0, 1.0) * brightness * 255.0).round() as u8,
-                ];
+                grid[r][c] = apply_matrix_brightness(rgb, cfg.brightness_pct);
             }
         }
         grid
@@ -1524,6 +1519,47 @@ impl MatrixRenderer {
         let th = 7.0 * scale;
         cv.draw_text_5x7_scaled(&text, (64.0 - tw) * 0.5, 32.0 - th * 0.5, scale, col);
         cv
+    }
+}
+
+/// Maps normalized `[0.0, 1.0]` RGB values through the RYUO III brightness curve (`0..=150%`):
+/// - `0%`: complete blackout (`[0, 0, 0]`).
+/// - `1..=100%`: linear ramp starting at `0.11` (the old `25%` visibility threshold) up to `1.00`.
+/// - `101..=150%`: overdrive mesh-punch boost (gamma lift, midtone gain, and gentle multi-die
+///   luminance bleed when saturated channels exceed `1.0`).
+pub fn apply_matrix_brightness(rgb: [f32; 3], brightness_pct: u8) -> [u8; 3] {
+    if brightness_pct == 0 {
+        return [0, 0, 0];
+    }
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let peak = r.max(g).max(b);
+    if peak <= 1e-4 {
+        return [0, 0, 0];
+    }
+
+    if brightness_pct <= 100 {
+        let t = (brightness_pct as f32) / 100.0;
+        let scale = 0.11 + 0.89 * t;
+        [
+            (r * scale * 255.0).round() as u8,
+            (g * scale * 255.0).round() as u8,
+            (b * scale * 255.0).round() as u8,
+        ]
+    } else {
+        let overdrive = ((brightness_pct.min(150) as f32) - 100.0) / 50.0;
+        let gain = 1.0 + overdrive * 0.75;
+        let gamma = 1.0 - overdrive * 0.18;
+        let raw_v = peak.powf(gamma) * gain;
+        let v = raw_v.min(1.0);
+        let bleed = ((raw_v - 1.0).max(0.0) * 0.28).min(0.22);
+        let map_ch = |ch: f32| -> u8 {
+            let norm = ch / peak;
+            let boosted = (norm + (1.0 - norm) * bleed) * v;
+            (boosted.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        [map_ch(r), map_ch(g), map_ch(b)]
     }
 }
 
@@ -3107,6 +3143,39 @@ mod tests {
         assert!(
             lit_hud > 20,
             "GTA VI HUD should render crisp bars, stars, and ammo: {lit_hud}"
+        );
+    }
+
+    #[test]
+    fn matrix_brightness_remaps_dead_zone_and_overdrives_to_150() {
+        assert_eq!(apply_matrix_brightness([1.0, 1.0, 1.0], 0), [0, 0, 0]);
+        assert_eq!(apply_matrix_brightness([0.0, 0.0, 0.0], 150), [0, 0, 0]);
+
+        let w1 = apply_matrix_brightness([1.0, 1.0, 1.0], 1);
+        let w25 = apply_matrix_brightness([1.0, 1.0, 1.0], 25);
+        let w50 = apply_matrix_brightness([1.0, 1.0, 1.0], 50);
+        let w100 = apply_matrix_brightness([1.0, 1.0, 1.0], 100);
+        assert!(w1[0] >= 30, "1% should start above old 25% floor: {w1:?}");
+        assert!(w1[0] < w25[0] && w25[0] < w50[0] && w50[0] < w100[0]);
+        assert_eq!(w100, [255, 255, 255]);
+
+        let mid_100 = apply_matrix_brightness([0.5, 0.25, 0.0], 100);
+        assert_eq!(mid_100, [128, 64, 0]);
+        let mid_150 = apply_matrix_brightness([0.5, 0.25, 0.0], 150);
+        assert!(
+            mid_150[0] > mid_100[0] && mid_150[1] > mid_100[1],
+            "150% should boost midtones: 100%={mid_100:?}, 150%={mid_150:?}"
+        );
+        assert!(
+            mid_150[0] > mid_150[1] && mid_150[1] > mid_150[2],
+            "150% should preserve hue ordering: {mid_150:?}"
+        );
+
+        let red_150 = apply_matrix_brightness([1.0, 0.0, 0.0], 150);
+        assert_eq!(red_150[0], 255);
+        assert!(
+            red_150[1] > 0 && red_150[1] < 70,
+            "150% should add gentle multi-die luminance lift on saturated red: {red_150:?}"
         );
     }
 }

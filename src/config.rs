@@ -712,7 +712,7 @@ impl AppConfig {
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
         self.matrix.rotation_deg = self.matrix.rotation_deg.rem_euclid(360);
         self.matrix.calibrated_rotation_deg = self.matrix.calibrated_rotation_deg.rem_euclid(360);
-        self.matrix.brightness_pct = self.matrix.brightness_pct.min(100);
+        self.matrix.brightness_pct = self.matrix.brightness_pct.min(150);
         self.matrix.speed_pct = self.matrix.speed_pct.clamp(10, 200);
         self.matrix.fps = self.matrix.fps.clamp(5, 30);
         if !self.matrix.screen_center_x.is_finite() {
