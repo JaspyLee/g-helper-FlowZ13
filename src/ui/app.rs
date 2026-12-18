@@ -694,8 +694,12 @@ impl GHelperApp {
                     } else {
                         ROG_CYAN
                     };
-                    ui.add(Gauge::new((t / 95.0).clamp(0.0, 1.0), &lbl).size(68.0).tint(g_col));
-                    ui.caption("CPU Temp");
+                    ui.horizontal_centered(|ui| {
+                        ui.add(Gauge::new((t / 95.0).clamp(0.0, 1.0), &lbl).size(68.0).tint(g_col));
+                    });
+                    ui.horizontal_centered(|ui| {
+                        ui.caption("CPU Temp");
+                    });
                 }
                 1 => {
                     let w = snap.cpu.ppt_w.unwrap_or(0.0);
@@ -704,13 +708,17 @@ impl GHelperApp {
                         .ppt_w
                         .map(|v| format!("{v:.0}W"))
                         .unwrap_or_else(|| "--".into());
-                    ui.add(Gauge::new((w / 162.0).clamp(0.0, 1.0), &lbl).size(68.0).tint(ROG_AMBER));
+                    ui.horizontal_centered(|ui| {
+                        ui.add(Gauge::new((w / 162.0).clamp(0.0, 1.0), &lbl).size(68.0).tint(ROG_AMBER));
+                    });
                     let clk = snap
                         .cpu
                         .fmax_mhz
                         .map(|m| format!("{:.2} GHz", m as f32 / 1000.0))
                         .unwrap_or_else(|| "CPU PPT".into());
-                    ui.caption(&clk);
+                    ui.horizontal_centered(|ui| {
+                        ui.caption(&clk);
+                    });
                 }
                 2 => {
                     let t = snap.gpu.as_ref().and_then(|g| g.temp_c).unwrap_or(0.0);
@@ -720,14 +728,18 @@ impl GHelperApp {
                         .and_then(|g| g.temp_c)
                         .map(|v| format!("{v:.0}°C"))
                         .unwrap_or_else(|| "--".into());
-                    ui.add(Gauge::new((t / 90.0).clamp(0.0, 1.0), &lbl).size(68.0).tint(ROG_GREEN));
+                    ui.horizontal_centered(|ui| {
+                        ui.add(Gauge::new((t / 90.0).clamp(0.0, 1.0), &lbl).size(68.0).tint(ROG_GREEN));
+                    });
                     let fan = snap
                         .gpu
                         .as_ref()
                         .and_then(|g| g.fan_percent)
                         .map(|f| format!("GPU Fan {f}%"))
                         .unwrap_or_else(|| "GPU Temp".into());
-                    ui.caption(&fan);
+                    ui.horizontal_centered(|ui| {
+                        ui.caption(&fan);
+                    });
                 }
                 _ => {
                     let w = snap.gpu.as_ref().and_then(|g| g.power_w).unwrap_or(0.0);
@@ -743,13 +755,17 @@ impl GHelperApp {
                         .and_then(|g| g.power_w)
                         .map(|v| format!("{v:.0}W"))
                         .unwrap_or_else(|| "--".into());
-                    ui.add(Gauge::new((w / max_w).clamp(0.0, 1.0), &lbl).size(68.0).tint(ROG_RED));
-                    ui.caption("GPU Power");
+                    ui.horizontal_centered(|ui| {
+                        ui.add(Gauge::new((w / max_w).clamp(0.0, 1.0), &lbl).size(68.0).tint(ROG_RED));
+                    });
+                    ui.horizontal_centered(|ui| {
+                        ui.caption("GPU Power");
+                    });
                 }
             });
         });
 
-        // 2. Performance & GPU/Display Deck
+        // 2. Balanced 2-Column Masonry Deck
         ui.grid(2, 12.0, |ui, col| {
             if col == 0 {
                 section(ui, "Performance & 9800X3D", |ui| {
@@ -765,18 +781,20 @@ impl GHelperApp {
                             .set_performance_mode(PerformanceMode::ALL[mode_idx], true);
                     }
 
-                    ui.horizontal(|ui| {
-                        if prof.apply_power {
-                            status_pill(
-                                ui,
-                                &format!("{}W / +{}MHz", prof.ppt_watts, prof.pbo_boost_mhz),
-                                ROG_AMBER,
-                            );
-                        }
-                        if prof.apply_fans {
-                            status_pill(ui, "Custom Fans", ROG_CYAN);
-                        }
-                    });
+                    if prof.apply_power || prof.apply_fans {
+                        ui.horizontal(|ui| {
+                            if prof.apply_power {
+                                status_pill(
+                                    ui,
+                                    &format!("{}W / +{}MHz", prof.ppt_watts, prof.pbo_boost_mhz),
+                                    ROG_AMBER,
+                                );
+                            }
+                            if prof.apply_fans {
+                                status_pill(ui, "Custom Fans", ROG_CYAN);
+                            }
+                        });
+                    }
 
                     ui.caption("9800X3D PPT Preset:");
                     let presets = [
@@ -799,94 +817,9 @@ impl GHelperApp {
                         }
                     });
                 });
-            } else {
-                section(ui, "GPU & Display", |ui| {
-                    let mode = cfg.active_mode;
-                    let mut prof = cfg.profile(mode).clone();
-                    let mut gpu_dirty = false;
 
-                    if let Some(ref g) = snap.gpu {
-                        ui.horizontal(|ui| {
-                            ui.strong(&g.name);
-                            if ui.add(Checkbox::new(&mut prof.apply_gpu, "Auto")).changed() {
-                                gpu_dirty = true;
-                            }
-                        });
-                        let mut stats = format!(
-                            "{:.0}°C  •  {:.1}W / {}W",
-                            g.temp_c.unwrap_or(0.0),
-                            g.power_w.unwrap_or(0.0),
-                            g.power_limit_w
-                        );
-                        if let (Some(used), Some(tot)) = (g.vram_used_mb, g.vram_total_mb) {
-                            stats.push_str(&format!(
-                                "  •  {:.1}/{:.0} GB",
-                                used as f32 / 1024.0,
-                                tot as f32 / 1024.0
-                            ));
-                        }
-                        ui.caption(&stats);
+                ui.space(2.0);
 
-                        let mut lim = prof.gpu_power_watts.clamp(g.min_power_w, g.max_power_w);
-                        let resp = labeled_slider_u32(
-                            ui,
-                            "Power Limit",
-                            &mut lim,
-                            g.min_power_w..=g.max_power_w,
-                            "W",
-                        );
-                        if resp.changed() {
-                            prof.gpu_power_watts = lim;
-                            gpu_dirty = true;
-                        }
-                        if resp.released || (resp.changed() && !resp.held) {
-                            match self.ctrl.gpu.set_power_limit_watts(lim) {
-                                Ok(w) => ui.ctx.toast(Some(Icon::Flash), format!("GPU Power Limit -> {w}W")),
-                                Err(e) => ui.ctx.toast(Some(Icon::Warning), e),
-                            }
-                        }
-
-                        if gpu_dirty {
-                            let mut c = self.ctrl.config.lock();
-                            *c.profile_mut(mode) = prof;
-                            let _ = c.save();
-                        }
-                    } else {
-                        ui.caption("NVML unavailable on this host.");
-                    }
-
-                    ui.separator();
-
-                    if let Some(ref d) = disp {
-                        ui.caption(&format!(
-                            "{} • {}×{} @ {} Hz",
-                            d.friendly_name, d.width, d.height, d.current_hz
-                        ));
-                        ui.horizontal(|ui| {
-                            for &hz in d.available_hz.iter().take(4) {
-                                let active = d.current_hz == hz;
-                                let lbl = format!("{hz} Hz");
-                                let btn = if active {
-                                    Button::new(&lbl).small().prominent()
-                                } else {
-                                    Button::new(&lbl).small()
-                                };
-                                if ui.add(btn).clicked() {
-                                    self.ctrl.set_refresh_rate(hz);
-                                    ui.ctx.toast(Some(Icon::Window), format!("Display -> {hz} Hz"));
-                                }
-                            }
-                        });
-                    } else {
-                        ui.caption("No active display detected.");
-                    }
-                });
-            }
-        });
-
-        // 3. Aura RGB & RYUO III Matrix Summary Deck
-        ui.grid(2, 12.0, |ui, col| {
-            if col == 0 {
                 section(ui, "Motherboard Aura RGB", |ui| {
                     let aura_ok = self.ctrl.aura.is_connected();
                     ui.horizontal(|ui| {
@@ -1006,6 +939,90 @@ impl GHelperApp {
                     }
                 });
             } else {
+                section(ui, "GPU & Display", |ui| {
+                    let mode = cfg.active_mode;
+                    let mut prof = cfg.profile(mode).clone();
+                    let mut gpu_dirty = false;
+
+                    if let Some(ref g) = snap.gpu {
+                        ui.horizontal(|ui| {
+                            ui.strong(&g.name);
+                            if ui.add(Checkbox::new(&mut prof.apply_gpu, "Auto")).changed() {
+                                gpu_dirty = true;
+                            }
+                        });
+                        let mut stats = format!(
+                            "{:.0}°C  •  {:.1}W / {}W",
+                            g.temp_c.unwrap_or(0.0),
+                            g.power_w.unwrap_or(0.0),
+                            g.power_limit_w
+                        );
+                        if let (Some(used), Some(tot)) = (g.vram_used_mb, g.vram_total_mb) {
+                            stats.push_str(&format!(
+                                "  •  {:.1}/{:.0} GB",
+                                used as f32 / 1024.0,
+                                tot as f32 / 1024.0
+                            ));
+                        }
+                        ui.caption(&stats);
+
+                        let mut lim = prof.gpu_power_watts.clamp(g.min_power_w, g.max_power_w);
+                        let resp = labeled_slider_u32(
+                            ui,
+                            "Power Limit",
+                            &mut lim,
+                            g.min_power_w..=g.max_power_w,
+                            "W",
+                        );
+                        if resp.changed() {
+                            prof.gpu_power_watts = lim;
+                            gpu_dirty = true;
+                        }
+                        if resp.released || (resp.changed() && !resp.held) {
+                            match self.ctrl.gpu.set_power_limit_watts(lim) {
+                                Ok(w) => ui.ctx.toast(Some(Icon::Flash), format!("GPU Power Limit -> {w}W")),
+                                Err(e) => ui.ctx.toast(Some(Icon::Warning), e),
+                            }
+                        }
+
+                        if gpu_dirty {
+                            let mut c = self.ctrl.config.lock();
+                            *c.profile_mut(mode) = prof;
+                            let _ = c.save();
+                        }
+                    } else {
+                        ui.caption("NVML unavailable on this host.");
+                    }
+
+                    ui.separator();
+
+                    if let Some(ref d) = disp {
+                        ui.caption(&format!(
+                            "{} • {}×{} @ {} Hz",
+                            d.friendly_name, d.width, d.height, d.current_hz
+                        ));
+                        ui.horizontal(|ui| {
+                            for &hz in d.available_hz.iter().take(4) {
+                                let active = d.current_hz == hz;
+                                let lbl = format!("{hz} Hz");
+                                let btn = if active {
+                                    Button::new(&lbl).small().prominent()
+                                } else {
+                                    Button::new(&lbl).small()
+                                };
+                                if ui.add(btn).clicked() {
+                                    self.ctrl.set_refresh_rate(hz);
+                                    ui.ctx.toast(Some(Icon::Window), format!("Display -> {hz} Hz"));
+                                }
+                            }
+                        });
+                    } else {
+                        ui.caption("No active display detected.");
+                    }
+                });
+
+                ui.space(2.0);
+
                 section(ui, "RYUO III Pixel Matrix", |ui| {
                     let mx_info = self.ctrl.matrix.info();
                     ui.horizontal(|ui| {
@@ -1082,26 +1099,44 @@ impl GHelperApp {
                     {
                         changed = true;
                     }
-                    if labeled_slider_u32(ui, "PPT Limit", &mut prof.ppt_watts, 30..=200, "W")
+                    ui.grid(2, 10.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            if labeled_slider_u32(ui, "PPT Limit", &mut prof.ppt_watts, 30..=200, "W")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        } else if labeled_slider_u32(
+                            ui,
+                            "TDC Limit",
+                            &mut prof.tdc_amps,
+                            20..=160,
+                            "A",
+                        )
                         .changed()
-                    {
-                        changed = true;
-                    }
-                    if labeled_slider_u32(ui, "TDC Limit", &mut prof.tdc_amps, 20..=160, "A")
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.grid(2, 10.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            if labeled_slider_u32(ui, "EDC Limit", &mut prof.edc_amps, 30..=220, "A")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        } else if labeled_slider_u32(
+                            ui,
+                            "TjMax",
+                            &mut prof.tjmax_c,
+                            65..=95,
+                            "°C",
+                        )
                         .changed()
-                    {
-                        changed = true;
-                    }
-                    if labeled_slider_u32(ui, "EDC Limit", &mut prof.edc_amps, 30..=220, "A")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if labeled_slider_u32(ui, "TjMax Thermal", &mut prof.tjmax_c, 65..=95, "°C")
-                        .changed()
-                    {
-                        changed = true;
-                    }
+                        {
+                            changed = true;
+                        }
+                    });
 
                     let mut boost_f = prof.pbo_boost_mhz as f32;
                     ui.horizontal(|ui| {
@@ -1117,31 +1152,32 @@ impl GHelperApp {
                         changed = true;
                     }
 
-                    ui.horizontal(|ui| {
-                        let mut scalar = prof.pbo_scalar.clamp(1, 10) as i32;
-                        ui.caption(&format!("Scalar: {scalar}x"));
-                        if ui.add(Stepper::new(&mut scalar, 1..=10)).changed() {
-                            prof.pbo_scalar = scalar as u8;
-                            changed = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        let mut boost_idx = CPU_BOOST_MODES
-                            .iter()
-                            .position(|&(id, _, _)| id == prof.cpu_boost)
-                            .unwrap_or(0);
-                        let boost_labels: Vec<&str> =
-                            CPU_BOOST_MODES.iter().map(|&(_, lbl, _)| lbl).collect();
-                        ui.caption("OS Boost:");
-                        if ComboBox::new(&mut boost_idx, &boost_labels)
-                            .width(168.0)
-                            .show(ui)
-                        {
-                            let id = CPU_BOOST_MODES[boost_idx].0;
-                            prof.cpu_boost = id;
-                            power::set_cpu_boost(id);
-                            changed = true;
+                    ui.grid(2, 10.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            let mut scalar = prof.pbo_scalar.clamp(1, 10) as i32;
+                            ui.caption(&format!("Scalar: {scalar}x"));
+                            if ui.add(Stepper::new(&mut scalar, 1..=10)).changed() {
+                                prof.pbo_scalar = scalar as u8;
+                                changed = true;
+                            }
+                        } else {
+                            let mut boost_idx = CPU_BOOST_MODES
+                                .iter()
+                                .position(|&(id, _, _)| id == prof.cpu_boost)
+                                .unwrap_or(0);
+                            let boost_labels: Vec<&str> =
+                                CPU_BOOST_MODES.iter().map(|&(_, lbl, _)| lbl).collect();
+                            ui.caption("OS Boost:");
+                            let w = ui.available_width().min(168.0);
+                            if ComboBox::new(&mut boost_idx, &boost_labels)
+                                .width(w)
+                                .show(ui)
+                            {
+                                let id = CPU_BOOST_MODES[boost_idx].0;
+                                prof.cpu_boost = id;
+                                power::set_cpu_boost(id);
+                                changed = true;
+                            }
                         }
                     });
 
@@ -1346,335 +1382,11 @@ impl GHelperApp {
         let preview = self.ctrl.matrix_preview.lock().clone();
         let (media_dims, media_err) = self.ctrl.matrix_media_status.lock().clone();
 
-        // 1. Hero Deck: Live 22x16 Circular Preview + Master Controls
-        ui.grid(2, 12.0, |ui, col| {
-            if col == 0 {
-                section(ui, "Live 22×16 Circular Preview", |ui| {
-                    let size = 196.0;
-                    let rect = ui.allocate(Vec2::splat(size));
-                    let center = rect.center();
-                    let radius = size * 0.45;
-                    let top_label = ui.layout_text(
-                        "TOP ↑",
-                        &TextStyle::new(10.0).weight(Weight::Semibold),
-                    );
-                    let mut p = ui.painter();
-
-                    let bezel = Rect::from_center_size(center, Vec2::splat((radius + 6.0) * 2.0));
-                    p.fill(bezel, Corner::Capsule, Color::hex(0x0A0C10));
-                    p.stroke(bezel, Corner::Capsule, 1.8, Color::hex(0x383E4E));
-                    p.text(
-                        vec2(center.x - top_label.size.x * 0.5, rect.min.y + 8.0),
-                        &top_label,
-                        ROG_CYAN,
-                    );
-
-                    for r in 0..MATRIX_ROWS {
-                        for c in 0..MATRIX_COLS {
-                            if LED_MAP[r][c] == 0 {
-                                continue;
-                            }
-                            let (nx, ny) = physical_led_norm(c, r);
-                            let (ux, uy) =
-                                rotate_to_upright(nx, ny, m_cfg.rotation_deg, m_cfg.flip_h);
-                            let pos = vec2(
-                                center.x + ux * (radius * 0.83),
-                                center.y + uy * (radius * 0.83),
-                            );
-                            let rgb = preview.grid[r][c];
-                            let is_lit = rgb[0] > 4 || rgb[1] > 4 || rgb[2] > 4;
-                            let led_col = if is_lit {
-                                rgb_to_color(rgb)
-                            } else {
-                                Color::hex(0x1C202A)
-                            };
-                            if is_lit {
-                                p.fill(
-                                    Rect::from_center_size(pos, Vec2::splat(10.0)),
-                                    Corner::Capsule,
-                                    led_col.alpha(0.24),
-                                );
-                            }
-                            p.fill(
-                                Rect::from_center_size(pos, Vec2::splat(5.6)),
-                                Corner::Capsule,
-                                led_col,
-                            );
-                        }
-                    }
-                });
-            } else {
-                section(ui, "RYUO III Controls", |ui| {
-                    if ui
-                        .add(Toggle::new(&mut m_cfg.enabled).label("Matrix Enabled").tint(ROG_RED))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-
-                    if info.is_ready() {
-                        status_pill(
-                            ui,
-                            &format!("HID + WinUSB Ready • {} frames", info.frames_sent),
-                            ROG_GREEN,
-                        );
-                    } else if info.is_detected() {
-                        status_pill(
-                            ui,
-                            &format!(
-                                "Partial (HID={}, WinUSB={})",
-                                info.hid_detected, info.winusb_detected
-                            ),
-                            ROG_AMBER,
-                        );
-                    } else {
-                        ui.caption("Hardware not detected (preview active)");
-                    }
-
-                    if let Some(ref err) = info.last_error {
-                        ui.styled_text(err, TextStyle::new(ui.ctx.theme.caption_size), ROG_AMBER);
-                        if info.access_denied && ui.add(Button::new("Open Services").small()).clicked()
-                        {
-                            self.ctrl.refresh_services();
-                            self.tab_idx = 5;
-                            self.on_tab_changed();
-                        }
-                    }
-
-                    if labeled_slider_u8(ui, "Brightness", &mut m_cfg.brightness_pct, 0..=100, "%")
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if labeled_slider_u8(ui, "Speed", &mut m_cfg.speed_pct, 10..=200, "%").changed()
-                    {
-                        dirty = true;
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.caption("FPS:");
-                        let fps_vals = [15u8, 20, 30];
-                        let mut fps_idx = fps_vals.iter().position(|&f| f == m_cfg.fps).unwrap_or(1);
-                        if ui
-                            .add(Segmented::new(&mut fps_idx, &["15", "20", "30"]))
-                            .changed()
-                        {
-                            m_cfg.fps = fps_vals[fps_idx];
-                            dirty = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.caption("Primary:");
-                        let mut c1 = rgb_to_color(m_cfg.color_primary);
-                        if ui.color_picker(&mut c1).changed() {
-                            m_cfg.color_primary = color_to_rgb(c1);
-                            dirty = true;
-                        }
-                        ui.space(8.0);
-                        ui.caption("Secondary:");
-                        let mut c2 = rgb_to_color(m_cfg.color_secondary);
-                        if ui.color_picker(&mut c2).changed() {
-                            m_cfg.color_secondary = color_to_rgb(c2);
-                            dirty = true;
-                        }
-                    });
-                });
-            }
-        });
-
-        // 2. Panel Orientation & Calibration (0° - 359°)
-        section(ui, "Panel Orientation & Calibration", |ui| {
-            let calibrating = self.matrix_calibrating_prev_mode.is_some()
-                && m_cfg.mode == MatrixMode::AlignCalibration;
-            let differs_from_default = m_cfg.rotation_deg != m_cfg.calibrated_rotation_deg
-                || m_cfg.flip_h != m_cfg.calibrated_flip_h;
-
-            ui.horizontal(|ui| {
-                // Interactive 108x108 Rotation Dial
-                let dial_size = 108.0;
-                let dial_resp = ui
-                    .allocate_response(Vec2::splat(dial_size), Sense::Drag)
-                    .on_hover_text(
-                        ui,
-                        "Drag dial to set angle • Cyan = Top (↑), Red = Bottom (↓)",
-                    );
-                let dc = dial_resp.rect.center();
-                let dr = dial_size * 0.43;
-
-                if dial_resp.pressed || dial_resp.held {
-                    ui.ctx.cursor = Cursor::Grab;
-                    if let Some(ptr) = dial_resp.pointer {
-                        let d = ptr - dc;
-                        if d.length() > 4.0 {
-                            let deg = d.x.atan2(-d.y).to_degrees().round() as i32;
-                            m_cfg.rotation_deg = deg.rem_euclid(360);
-                            dirty = true;
-                        }
-                    }
-                }
-
-                let angle_layout = ui.layout_text(
-                    &format!("{}°", m_cfg.rotation_deg),
-                    &TextStyle::new(11.5).weight(Weight::Semibold),
-                );
-                let mut p = ui.painter();
-                let dial_circle = Rect::from_center_size(dc, Vec2::splat(dr * 2.0));
-                p.fill(dial_circle, Corner::Capsule, Color::hex(0x10131A));
-                p.stroke(dial_circle, Corner::Capsule, 1.5, Color::hex(0x40485C));
-                for step in 0..8 {
-                    let a = (step as f32 * 45.0).to_radians();
-                    let p1 = vec2(dc.x + a.sin() * (dr - 5.0), dc.y - a.cos() * (dr - 5.0));
-                    let p2 = vec2(dc.x + a.sin() * dr, dc.y - a.cos() * dr);
-                    p.line(p1, p2, 1.1, Color::hex(0x505A70));
-                }
-
-                let ang_rad = (m_cfg.rotation_deg as f32).to_radians();
-                let top_dir = vec2(ang_rad.sin(), -ang_rad.cos());
-                let top_pt = dc + top_dir * (dr - 6.0);
-                let bot_pt = dc - top_dir * (dr - 6.0);
-
-                p.line(dc, bot_pt, 2.2, ROG_RED);
-                p.fill(
-                    Rect::from_center_size(bot_pt, Vec2::splat(8.0)),
-                    Corner::Capsule,
-                    ROG_RED,
-                );
-                p.line(dc, top_pt, 2.4, ROG_CYAN);
-                p.fill(
-                    Rect::from_center_size(top_pt, Vec2::splat(9.5)),
-                    Corner::Capsule,
-                    ROG_CYAN,
-                );
-                let hub = Rect::from_center_size(dc, Vec2::splat(28.0));
-                p.fill(hub, Corner::Capsule, Color::hex(0x181C26));
-                p.text_centered(hub, &angle_layout, Color::WHITE, 1.0);
-
-                ui.space(12.0);
-
-                ui.vertical(ui.available_width().max(260.0), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.caption(&format!("Default: {}°", m_cfg.calibrated_rotation_deg));
-                        let align_active =
-                            m_cfg.enabled && m_cfg.mode == MatrixMode::AlignCalibration;
-                        let cal_btn = if align_active {
-                            Button::new("Calibrate Top/Bot").small().tinted(ROG_CYAN)
-                        } else {
-                            Button::new("Calibrate Top/Bot").small()
-                        };
-                        if ui.add(cal_btn).clicked() {
-                            if m_cfg.mode != MatrixMode::AlignCalibration {
-                                self.matrix_calibrating_prev_mode = Some(m_cfg.mode);
-                            }
-                            m_cfg.enabled = true;
-                            m_cfg.mode = MatrixMode::AlignCalibration;
-                            dirty = true;
-                        }
-
-                        let save_highlight = calibrating || differs_from_default;
-                        let save_btn = if save_highlight {
-                            Button::new("Save Default").small().tinted(ROG_GREEN)
-                        } else {
-                            Button::new("Save Default").small()
-                        };
-                        if ui.add(save_btn).clicked() {
-                            m_cfg.calibrated_rotation_deg = m_cfg.rotation_deg;
-                            m_cfg.calibrated_flip_h = m_cfg.flip_h;
-                            if let Some(prev) = self.matrix_calibrating_prev_mode.take() {
-                                m_cfg.mode = prev;
-                            }
-                            dirty = true;
-                            ui.ctx.toast(
-                                Some(Icon::Check),
-                                format!(
-                                    "Saved orientation default: {}°",
-                                    m_cfg.calibrated_rotation_deg
-                                ),
-                            );
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(Button::new("Swap Top/Bot").small())
-                            .on_hover_text(ui, "Rotate 180° to swap top and bottom")
-                            .clicked()
-                        {
-                            m_cfg.rotation_deg = (m_cfg.rotation_deg + 180).rem_euclid(360);
-                            dirty = true;
-                        }
-                        if differs_from_default
-                            && ui
-                                .add(
-                                    Button::new(&format!(
-                                        "Reset ({}°)",
-                                        m_cfg.calibrated_rotation_deg
-                                    ))
-                                    .small(),
-                                )
-                                .clicked()
-                        {
-                            m_cfg.rotation_deg = m_cfg.calibrated_rotation_deg;
-                            m_cfg.flip_h = m_cfg.calibrated_flip_h;
-                            dirty = true;
-                        }
-                        if calibrating && ui.add(Button::new("Cancel").small()).clicked() {
-                            m_cfg.rotation_deg = m_cfg.calibrated_rotation_deg;
-                            m_cfg.flip_h = m_cfg.calibrated_flip_h;
-                            if let Some(prev) = self.matrix_calibrating_prev_mode.take() {
-                                m_cfg.mode = prev;
-                            }
-                            dirty = true;
-                        }
-                        if ui.add(Checkbox::new(&mut m_cfg.flip_h, "Flip H")).changed() {
-                            dirty = true;
-                        }
-                    });
-
-                    if labeled_slider_i32(ui, "Angle", &mut m_cfg.rotation_deg, 0..=359, "°")
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                for delta in [-45, -5, -1, 1, 5, 45] {
-                    let lbl = if delta > 0 {
-                        format!("+{delta}°")
-                    } else {
-                        format!("{delta}°")
-                    };
-                    if ui.add(Button::new(&lbl).small()).clicked() {
-                        m_cfg.rotation_deg = (m_cfg.rotation_deg + delta).rem_euclid(360);
-                        dirty = true;
-                    }
-                }
-            });
-
-            ui.horizontal(|ui| {
-                for deg in [0, 45, 90, 135, 180, 225, 270, 315] {
-                    let active = m_cfg.rotation_deg == deg;
-                    let lbl = format!("{deg}°");
-                    let btn = if active {
-                        Button::new(&lbl).small().prominent()
-                    } else {
-                        Button::new(&lbl).small()
-                    };
-                    if ui.add(btn).clicked() {
-                        m_cfg.rotation_deg = deg;
-                        dirty = true;
-                    }
-                }
-            });
-        });
-
-        // 3. Animation & Effects
+        // 1. Animation & Effects (Top Selector)
         section(ui, "Animation & Effects", |ui| {
-            let cols = 4usize;
+            let cols = 5usize;
             for chunk in MatrixMode::ALL.chunks(cols) {
-                ui.grid(cols, 8.0, |ui, c_idx| {
+                ui.grid(cols, 6.0, |ui, c_idx| {
                     if let Some(&mode) = chunk.get(c_idx) {
                         let active = m_cfg.mode == mode;
                         let btn = if active {
@@ -1722,23 +1434,26 @@ impl GHelperApp {
                 }
                 MatrixMode::Fire => {
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.caption("Fire Style:");
-                        let mut pal_idx = FirePalette::ALL
-                            .iter()
-                            .position(|&p| p == m_cfg.fire_palette)
-                            .unwrap_or(0);
-                        let pal_labels: Vec<&str> =
-                            FirePalette::ALL.iter().map(|p| p.label()).collect();
-                        if ui.add(Segmented::new(&mut pal_idx, &pal_labels)).changed() {
-                            m_cfg.fire_palette = FirePalette::ALL[pal_idx];
-                            dirty = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(Toggle::new(&mut m_cfg.fire_sparks_enabled).label("Shooting Sparks"))
+                    ui.grid(2, 12.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            ui.horizontal(|ui| {
+                                ui.caption("Fire Style:");
+                                let mut pal_idx = FirePalette::ALL
+                                    .iter()
+                                    .position(|&p| p == m_cfg.fire_palette)
+                                    .unwrap_or(0);
+                                let pal_labels: Vec<&str> =
+                                    FirePalette::ALL.iter().map(|p| p.label()).collect();
+                                if ui.add(Segmented::new(&mut pal_idx, &pal_labels)).changed() {
+                                    m_cfg.fire_palette = FirePalette::ALL[pal_idx];
+                                    dirty = true;
+                                }
+                            });
+                        } else if ui
+                            .add(
+                                Toggle::new(&mut m_cfg.fire_sparks_enabled)
+                                    .label("Shooting Sparks"),
+                            )
                             .changed()
                         {
                             dirty = true;
@@ -1837,29 +1552,44 @@ impl GHelperApp {
                     if !m_cfg.gta_hud_demo {
                         let mut st = crate::gta_hud::get_state();
                         let mut hud_changed = false;
-                        if labeled_slider_u8(ui, "Health", &mut st.health, 0..=100, "%")
-                            .changed()
-                        {
-                            hud_changed = true;
-                        }
-                        if labeled_slider_u8(ui, "Armor", &mut st.armor, 0..=100, "%")
-                            .changed()
-                        {
-                            hud_changed = true;
-                        }
-                        if labeled_slider_u8(ui, "Stamina", &mut st.stamina, 0..=100, "%")
-                            .changed()
-                        {
-                            hud_changed = true;
-                        }
-                        let mut clip_u8 = st.ammo_clip.min(60) as u8;
-                        if labeled_slider_u8(ui, "Ammo Clip", &mut clip_u8, 0..=60, "")
-                            .changed()
-                        {
-                            st.ammo_clip = clip_u8 as u16;
-                            st.ammo_clip_max = st.ammo_clip_max.max(st.ammo_clip).max(30);
-                            hud_changed = true;
-                        }
+                        ui.grid(2, 10.0, |ui, c_idx| {
+                            if c_idx == 0 {
+                                if labeled_slider_u8(ui, "Health", &mut st.health, 0..=100, "%")
+                                    .changed()
+                                {
+                                    hud_changed = true;
+                                }
+                            } else if labeled_slider_u8(ui, "Armor", &mut st.armor, 0..=100, "%")
+                                .changed()
+                            {
+                                hud_changed = true;
+                            }
+                        });
+                        ui.grid(2, 10.0, |ui, c_idx| {
+                            if c_idx == 0 {
+                                if labeled_slider_u8(
+                                    ui,
+                                    "Stamina",
+                                    &mut st.stamina,
+                                    0..=100,
+                                    "%",
+                                )
+                                .changed()
+                                {
+                                    hud_changed = true;
+                                }
+                            } else {
+                                let mut clip_u8 = st.ammo_clip.min(60) as u8;
+                                if labeled_slider_u8(ui, "Ammo Clip", &mut clip_u8, 0..=60, "")
+                                    .changed()
+                                {
+                                    st.ammo_clip = clip_u8 as u16;
+                                    st.ammo_clip_max =
+                                        st.ammo_clip_max.max(st.ammo_clip).max(30);
+                                    hud_changed = true;
+                                }
+                            }
+                        });
                         ui.horizontal(|ui| {
                             ui.caption("Wanted:");
                             for stars in 0..=5u8 {
@@ -2087,7 +1817,6 @@ impl GHelperApp {
                         p.text_centered(rect, l, Color::gray(0.55), 1.0);
                     }
                     p.stroke(rect, Corner::Radius(10.0), 1.0, Color::hex(0x383E4E));
-                    // Contrast halo + cyan selection circle + crosshair + handle
                     p.arc(c_pos, r_ui, 3.6, 0.0, TAU, Color::black(0.6), Color::black(0.6));
                     p.arc(c_pos, r_ui, 1.8, 0.0, TAU, ROG_CYAN, ROG_CYAN);
                     p.line(
@@ -2176,6 +1905,343 @@ impl GHelperApp {
                 }
                 _ => {}
             }
+        });
+
+        // 2. Preview & Controls Deck (Balanced 2-Column)
+        ui.grid(2, 12.0, |ui, col| {
+            if col == 0 {
+                section(ui, "Live 22×16 Circular Preview", |ui| {
+                    let avail_w = ui.available_width().max(220.0);
+                    let preview_h = avail_w.clamp(228.0, 260.0);
+                    let rect = ui.allocate(vec2(avail_w, preview_h));
+                    let center = rect.center();
+                    let radius = (preview_h * 0.455).min(avail_w * 0.455);
+                    let halo_d = (radius * 0.118).clamp(10.5, 13.5);
+                    let dot_d = (radius * 0.064).clamp(5.8, 7.2);
+                    let top_label = ui.layout_text(
+                        "TOP ↑",
+                        &TextStyle::new(10.0).weight(Weight::Semibold),
+                    );
+                    let mut p = ui.painter();
+
+                    let bezel = Rect::from_center_size(center, Vec2::splat((radius + 6.0) * 2.0));
+                    p.fill(bezel, Corner::Capsule, Color::hex(0x0A0C10));
+                    p.stroke(bezel, Corner::Capsule, 1.8, Color::hex(0x383E4E));
+                    p.text(
+                        vec2(center.x - top_label.size.x * 0.5, center.y - radius + 4.0),
+                        &top_label,
+                        ROG_CYAN,
+                    );
+
+                    for r in 0..MATRIX_ROWS {
+                        for c in 0..MATRIX_COLS {
+                            if LED_MAP[r][c] == 0 {
+                                continue;
+                            }
+                            let (nx, ny) = physical_led_norm(c, r);
+                            let (ux, uy) =
+                                rotate_to_upright(nx, ny, m_cfg.rotation_deg, m_cfg.flip_h);
+                            let pos = vec2(
+                                center.x + ux * (radius * 0.83),
+                                center.y + uy * (radius * 0.83),
+                            );
+                            let rgb = preview.grid[r][c];
+                            let is_lit = rgb[0] > 4 || rgb[1] > 4 || rgb[2] > 4;
+                            let led_col = if is_lit {
+                                rgb_to_color(rgb)
+                            } else {
+                                Color::hex(0x1C202A)
+                            };
+                            if is_lit {
+                                p.fill(
+                                    Rect::from_center_size(pos, Vec2::splat(halo_d)),
+                                    Corner::Capsule,
+                                    led_col.alpha(0.24),
+                                );
+                            }
+                            p.fill(
+                                Rect::from_center_size(pos, Vec2::splat(dot_d)),
+                                Corner::Capsule,
+                                led_col,
+                            );
+                        }
+                    }
+
+                    ui.horizontal_centered(|ui| {
+                        ui.caption(&format!(
+                            "{} • {}° • {}% • {} FPS",
+                            m_cfg.mode.label(),
+                            m_cfg.rotation_deg,
+                            m_cfg.brightness_pct,
+                            m_cfg.fps
+                        ));
+                    });
+                });
+            } else {
+                section(ui, "RYUO III Controls", |ui| {
+                    if ui
+                        .add(Toggle::new(&mut m_cfg.enabled).label("Matrix Enabled").tint(ROG_RED))
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+
+                    if info.is_ready() {
+                        status_pill(
+                            ui,
+                            &format!("HID + WinUSB Ready • {} frames", info.frames_sent),
+                            ROG_GREEN,
+                        );
+                    } else if info.is_detected() {
+                        status_pill(
+                            ui,
+                            &format!(
+                                "Partial (HID={}, WinUSB={})",
+                                info.hid_detected, info.winusb_detected
+                            ),
+                            ROG_AMBER,
+                        );
+                    } else {
+                        ui.caption("Hardware not detected (preview active)");
+                    }
+
+                    if let Some(ref err) = info.last_error {
+                        ui.styled_text(err, TextStyle::new(ui.ctx.theme.caption_size), ROG_AMBER);
+                        if info.access_denied && ui.add(Button::new("Open Services").small()).clicked()
+                        {
+                            self.ctrl.refresh_services();
+                            self.tab_idx = 5;
+                            self.on_tab_changed();
+                        }
+                    }
+
+                    if labeled_slider_u8(ui, "Brightness", &mut m_cfg.brightness_pct, 0..=100, "%")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    if labeled_slider_u8(ui, "Speed", &mut m_cfg.speed_pct, 10..=200, "%").changed()
+                    {
+                        dirty = true;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.caption("FPS:");
+                        let fps_vals = [15u8, 20, 30];
+                        let mut fps_idx = fps_vals.iter().position(|&f| f == m_cfg.fps).unwrap_or(1);
+                        if ui
+                            .add(Segmented::new(&mut fps_idx, &["15", "20", "30"]))
+                            .changed()
+                        {
+                            m_cfg.fps = fps_vals[fps_idx];
+                            dirty = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.caption("Primary:");
+                        let mut c1 = rgb_to_color(m_cfg.color_primary);
+                        if ui.color_picker(&mut c1).changed() {
+                            m_cfg.color_primary = color_to_rgb(c1);
+                            dirty = true;
+                        }
+                        ui.space(8.0);
+                        ui.caption("Secondary:");
+                        let mut c2 = rgb_to_color(m_cfg.color_secondary);
+                        if ui.color_picker(&mut c2).changed() {
+                            m_cfg.color_secondary = color_to_rgb(c2);
+                            dirty = true;
+                        }
+                    });
+                });
+            }
+        });
+
+        // 3. Panel Orientation & Calibration (0° - 359°)
+        section(ui, "Panel Orientation & Calibration", |ui| {
+            let calibrating = self.matrix_calibrating_prev_mode.is_some()
+                && m_cfg.mode == MatrixMode::AlignCalibration;
+            let differs_from_default = m_cfg.rotation_deg != m_cfg.calibrated_rotation_deg
+                || m_cfg.flip_h != m_cfg.calibrated_flip_h;
+
+            ui.horizontal(|ui| {
+                // Interactive 108x108 Rotation Dial
+                let dial_size = 108.0;
+                let dial_resp = ui
+                    .allocate_response(Vec2::splat(dial_size), Sense::Drag)
+                    .on_hover_text(
+                        ui,
+                        "Drag dial to set angle • Cyan = Top (↑), Red = Bottom (↓)",
+                    );
+                let dc = dial_resp.rect.center();
+                let dr = dial_size * 0.43;
+
+                if dial_resp.pressed || dial_resp.held {
+                    ui.ctx.cursor = Cursor::Grab;
+                    if let Some(ptr) = dial_resp.pointer {
+                        let d = ptr - dc;
+                        if d.length() > 4.0 {
+                            let deg = d.x.atan2(-d.y).to_degrees().round() as i32;
+                            m_cfg.rotation_deg = deg.rem_euclid(360);
+                            dirty = true;
+                        }
+                    }
+                }
+
+                let angle_layout = ui.layout_text(
+                    &format!("{}°", m_cfg.rotation_deg),
+                    &TextStyle::new(11.5).weight(Weight::Semibold),
+                );
+                let mut p = ui.painter();
+                let dial_circle = Rect::from_center_size(dc, Vec2::splat(dr * 2.0));
+                p.fill(dial_circle, Corner::Capsule, Color::hex(0x10131A));
+                p.stroke(dial_circle, Corner::Capsule, 1.5, Color::hex(0x40485C));
+                for step in 0..8 {
+                    let a = (step as f32 * 45.0).to_radians();
+                    let p1 = vec2(dc.x + a.sin() * (dr - 5.0), dc.y - a.cos() * (dr - 5.0));
+                    let p2 = vec2(dc.x + a.sin() * dr, dc.y - a.cos() * dr);
+                    p.line(p1, p2, 1.1, Color::hex(0x505A70));
+                }
+
+                let ang_rad = (m_cfg.rotation_deg as f32).to_radians();
+                let top_dir = vec2(ang_rad.sin(), -ang_rad.cos());
+                let top_pt = dc + top_dir * (dr - 6.0);
+                let bot_pt = dc - top_dir * (dr - 6.0);
+
+                p.line(dc, bot_pt, 2.2, ROG_RED);
+                p.fill(
+                    Rect::from_center_size(bot_pt, Vec2::splat(8.0)),
+                    Corner::Capsule,
+                    ROG_RED,
+                );
+                p.line(dc, top_pt, 2.4, ROG_CYAN);
+                p.fill(
+                    Rect::from_center_size(top_pt, Vec2::splat(9.5)),
+                    Corner::Capsule,
+                    ROG_CYAN,
+                );
+                let hub = Rect::from_center_size(dc, Vec2::splat(28.0));
+                p.fill(hub, Corner::Capsule, Color::hex(0x181C26));
+                p.text_centered(hub, &angle_layout, Color::WHITE, 1.0);
+
+                ui.space(12.0);
+
+                ui.vertical(ui.available_width().max(260.0), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.caption(&format!("Default: {}°", m_cfg.calibrated_rotation_deg));
+                        let align_active =
+                            m_cfg.enabled && m_cfg.mode == MatrixMode::AlignCalibration;
+                        let cal_btn = if align_active {
+                            Button::new("Calibrate Top/Bot").small().tinted(ROG_CYAN)
+                        } else {
+                            Button::new("Calibrate Top/Bot").small()
+                        };
+                        if ui.add(cal_btn).clicked() {
+                            if m_cfg.mode != MatrixMode::AlignCalibration {
+                                self.matrix_calibrating_prev_mode = Some(m_cfg.mode);
+                            }
+                            m_cfg.enabled = true;
+                            m_cfg.mode = MatrixMode::AlignCalibration;
+                            dirty = true;
+                        }
+
+                        let save_highlight = calibrating || differs_from_default;
+                        let save_btn = if save_highlight {
+                            Button::new("Save Default").small().tinted(ROG_GREEN)
+                        } else {
+                            Button::new("Save Default").small()
+                        };
+                        if ui.add(save_btn).clicked() {
+                            m_cfg.calibrated_rotation_deg = m_cfg.rotation_deg;
+                            m_cfg.calibrated_flip_h = m_cfg.flip_h;
+                            if let Some(prev) = self.matrix_calibrating_prev_mode.take() {
+                                m_cfg.mode = prev;
+                            }
+                            dirty = true;
+                            ui.ctx.toast(
+                                Some(Icon::Check),
+                                format!(
+                                    "Saved orientation default: {}°",
+                                    m_cfg.calibrated_rotation_deg
+                                ),
+                            );
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::new("Swap Top/Bot").small())
+                            .on_hover_text(ui, "Rotate 180° to swap top and bottom")
+                            .clicked()
+                        {
+                            m_cfg.rotation_deg = (m_cfg.rotation_deg + 180).rem_euclid(360);
+                            dirty = true;
+                        }
+                        if differs_from_default
+                            && ui
+                                .add(
+                                    Button::new(&format!(
+                                        "Reset ({}°)",
+                                        m_cfg.calibrated_rotation_deg
+                                    ))
+                                    .small(),
+                                )
+                                .clicked()
+                        {
+                            m_cfg.rotation_deg = m_cfg.calibrated_rotation_deg;
+                            m_cfg.flip_h = m_cfg.calibrated_flip_h;
+                            dirty = true;
+                        }
+                        if calibrating && ui.add(Button::new("Cancel").small()).clicked() {
+                            m_cfg.rotation_deg = m_cfg.calibrated_rotation_deg;
+                            m_cfg.flip_h = m_cfg.calibrated_flip_h;
+                            if let Some(prev) = self.matrix_calibrating_prev_mode.take() {
+                                m_cfg.mode = prev;
+                            }
+                            dirty = true;
+                        }
+                        if ui.add(Checkbox::new(&mut m_cfg.flip_h, "Flip H")).changed() {
+                            dirty = true;
+                        }
+                    });
+
+                    if labeled_slider_i32(ui, "Angle", &mut m_cfg.rotation_deg, 0..=359, "°")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                });
+            });
+
+            ui.horizontal(|ui| {
+                for delta in [-45, -5, -1, 1, 5, 45] {
+                    let lbl = if delta > 0 {
+                        format!("+{delta}°")
+                    } else {
+                        format!("{delta}°")
+                    };
+                    if ui.add(Button::new(&lbl).small()).clicked() {
+                        m_cfg.rotation_deg = (m_cfg.rotation_deg + delta).rem_euclid(360);
+                        dirty = true;
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                for deg in [0, 45, 90, 135, 180, 225, 270, 315] {
+                    let active = m_cfg.rotation_deg == deg;
+                    let lbl = format!("{deg}°");
+                    let btn = if active {
+                        Button::new(&lbl).small().prominent()
+                    } else {
+                        Button::new(&lbl).small()
+                    };
+                    if ui.add(btn).clicked() {
+                        m_cfg.rotation_deg = deg;
+                        dirty = true;
+                    }
+                }
+            });
         });
 
         if dirty {
@@ -2656,31 +2722,51 @@ impl GHelperApp {
                     }
 
                     ui.caption("Imposed Glassy Backdrop:");
-                    ui.horizontal(|ui| {
-                        let none_active = cfg.glass_backdrop_opacity < 0.01;
-                        let none_btn = if none_active {
-                            Button::new("None").small().prominent()
-                        } else {
-                            Button::new("None").small()
-                        };
-                        if ui.add(none_btn).clicked() {
-                            cfg.glass_backdrop_opacity = 0.0;
-                            dirty = true;
+                    ui.grid(3, 6.0, |ui, c_idx| match c_idx {
+                        0 => {
+                            let none_active = cfg.glass_backdrop_opacity < 0.01;
+                            let none_btn = if none_active {
+                                Button::new("None").small().prominent()
+                            } else {
+                                Button::new("None").small()
+                            };
+                            if ui.add(none_btn).clicked() {
+                                cfg.glass_backdrop_opacity = 0.0;
+                                dirty = true;
+                            }
                         }
-
-                        for (i, b) in BACKDROPS.iter().enumerate() {
+                        1 => {
                             let active = cfg.glass_backdrop_opacity >= 0.01
                                 && cfg.glass_backdrop_image.trim().is_empty()
-                                && cfg.glass_backdrop == i;
+                                && cfg.glass_backdrop == 0;
                             let btn = if active {
-                                Button::new(b.name).small().prominent()
+                                Button::new(BACKDROPS[0].name).small().prominent()
                             } else {
-                                Button::new(b.name).small()
+                                Button::new(BACKDROPS[0].name).small()
                             };
                             if ui.add(btn).clicked() {
-                                cfg.glass_backdrop = i;
+                                cfg.glass_backdrop = 0;
                                 cfg.glass_backdrop_image.clear();
-                                cfg.dark_theme = b.dark;
+                                cfg.dark_theme = BACKDROPS[0].dark;
+                                if cfg.glass_backdrop_opacity < 0.05 {
+                                    cfg.glass_backdrop_opacity = 0.55;
+                                }
+                                dirty = true;
+                            }
+                        }
+                        _ => {
+                            let active = cfg.glass_backdrop_opacity >= 0.01
+                                && cfg.glass_backdrop_image.trim().is_empty()
+                                && cfg.glass_backdrop == 1;
+                            let btn = if active {
+                                Button::new(BACKDROPS[1].name).small().prominent()
+                            } else {
+                                Button::new(BACKDROPS[1].name).small()
+                            };
+                            if ui.add(btn).clicked() {
+                                cfg.glass_backdrop = 1;
+                                cfg.glass_backdrop_image.clear();
+                                cfg.dark_theme = BACKDROPS[1].dark;
                                 if cfg.glass_backdrop_opacity < 0.05 {
                                     cfg.glass_backdrop_opacity = 0.55;
                                 }
@@ -2688,21 +2774,63 @@ impl GHelperApp {
                             }
                         }
                     });
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(Button::new("Custom Image...").icon(Icon::Photo).small())
-                            .clicked()
-                        {
-                            if let Some(chosen) = pick_backdrop_image_dialog() {
-                                cfg.glass_backdrop_image = chosen;
+                    ui.grid(3, 6.0, |ui, c_idx| match c_idx {
+                        0 => {
+                            let active = cfg.glass_backdrop_opacity >= 0.01
+                                && cfg.glass_backdrop_image.trim().is_empty()
+                                && cfg.glass_backdrop == 2;
+                            let btn = if active {
+                                Button::new(BACKDROPS[2].name).small().prominent()
+                            } else {
+                                Button::new(BACKDROPS[2].name).small()
+                            };
+                            if ui.add(btn).clicked() {
+                                cfg.glass_backdrop = 2;
+                                cfg.glass_backdrop_image.clear();
+                                cfg.dark_theme = BACKDROPS[2].dark;
                                 if cfg.glass_backdrop_opacity < 0.05 {
                                     cfg.glass_backdrop_opacity = 0.55;
                                 }
                                 dirty = true;
                             }
                         }
-                        if !cfg.glass_backdrop_image.trim().is_empty() {
+                        1 => {
+                            let active = cfg.glass_backdrop_opacity >= 0.01
+                                && cfg.glass_backdrop_image.trim().is_empty()
+                                && cfg.glass_backdrop == 3;
+                            let btn = if active {
+                                Button::new(BACKDROPS[3].name).small().prominent()
+                            } else {
+                                Button::new(BACKDROPS[3].name).small()
+                            };
+                            if ui.add(btn).clicked() {
+                                cfg.glass_backdrop = 3;
+                                cfg.glass_backdrop_image.clear();
+                                cfg.dark_theme = BACKDROPS[3].dark;
+                                if cfg.glass_backdrop_opacity < 0.05 {
+                                    cfg.glass_backdrop_opacity = 0.55;
+                                }
+                                dirty = true;
+                            }
+                        }
+                        _ => {
+                            if ui
+                                .add(Button::new("Custom...").icon(Icon::Photo).small())
+                                .clicked()
+                            {
+                                if let Some(chosen) = pick_backdrop_image_dialog() {
+                                    cfg.glass_backdrop_image = chosen;
+                                    if cfg.glass_backdrop_opacity < 0.05 {
+                                        cfg.glass_backdrop_opacity = 0.55;
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    });
+
+                    if !cfg.glass_backdrop_image.trim().is_empty() {
+                        ui.horizontal(|ui| {
                             let name = std::path::Path::new(&cfg.glass_backdrop_image)
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -2712,8 +2840,8 @@ impl GHelperApp {
                                 cfg.glass_backdrop_image.clear();
                                 dirty = true;
                             }
-                        }
-                    });
+                        });
+                    }
                     if !self.custom_backdrop_err.is_empty() {
                         ui.styled_text(
                             &self.custom_backdrop_err,
@@ -2722,44 +2850,66 @@ impl GHelperApp {
                         );
                     }
 
-                    let mut bg_pct = cfg.glass_backdrop_opacity * 100.0;
-                    if labeled_slider_f32(
-                        ui,
-                        "Backdrop Opacity",
-                        &mut bg_pct,
-                        0.0..=100.0,
-                        "%",
-                        0,
-                    )
-                    .changed()
-                    {
-                        cfg.glass_backdrop_opacity = (bg_pct / 100.0).clamp(0.0, 1.0);
-                        dirty = true;
-                    }
+                    ui.grid(2, 10.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            let mut bg_pct = cfg.glass_backdrop_opacity * 100.0;
+                            if labeled_slider_f32(ui, "Backdrop", &mut bg_pct, 0.0..=100.0, "%", 0)
+                                .changed()
+                            {
+                                cfg.glass_backdrop_opacity = (bg_pct / 100.0).clamp(0.0, 1.0);
+                                dirty = true;
+                            }
+                        } else {
+                            let mut veil_pct = cfg.glass_shell_opacity * 100.0;
+                            if labeled_slider_f32(
+                                ui,
+                                "Shell Veil",
+                                &mut veil_pct,
+                                0.0..=100.0,
+                                "%",
+                                0,
+                            )
+                            .changed()
+                            {
+                                cfg.glass_shell_opacity = (veil_pct / 100.0).clamp(0.0, 1.0);
+                                dirty = true;
+                            }
+                        }
+                    });
 
-                    let mut veil_pct = cfg.glass_shell_opacity * 100.0;
-                    if labeled_slider_f32(ui, "Shell Veil", &mut veil_pct, 0.0..=100.0, "%", 0)
-                        .changed()
-                    {
-                        cfg.glass_shell_opacity = (veil_pct / 100.0).clamp(0.0, 1.0);
-                        dirty = true;
-                    }
-
-                    let mut card_pct = cfg.glass_card_opacity * 100.0;
-                    if labeled_slider_f32(ui, "Card Opacity", &mut card_pct, 10.0..=100.0, "%", 0)
-                        .changed()
-                    {
-                        cfg.glass_card_opacity = (card_pct / 100.0).clamp(0.10, 1.0);
-                        dirty = true;
-                    }
-
-                    let mut tint_pct = cfg.glass_tint * 100.0;
-                    if labeled_slider_f32(ui, "Glass Frost", &mut tint_pct, 0.0..=100.0, "%", 0)
-                        .changed()
-                    {
-                        cfg.glass_tint = (tint_pct / 100.0).clamp(0.0, 1.0);
-                        dirty = true;
-                    }
+                    ui.grid(2, 10.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            let mut card_pct = cfg.glass_card_opacity * 100.0;
+                            if labeled_slider_f32(
+                                ui,
+                                "Card Opacity",
+                                &mut card_pct,
+                                10.0..=100.0,
+                                "%",
+                                0,
+                            )
+                            .changed()
+                            {
+                                cfg.glass_card_opacity = (card_pct / 100.0).clamp(0.10, 1.0);
+                                dirty = true;
+                            }
+                        } else {
+                            let mut tint_pct = cfg.glass_tint * 100.0;
+                            if labeled_slider_f32(
+                                ui,
+                                "Glass Frost",
+                                &mut tint_pct,
+                                0.0..=100.0,
+                                "%",
+                                0,
+                            )
+                            .changed()
+                            {
+                                cfg.glass_tint = (tint_pct / 100.0).clamp(0.0, 1.0);
+                                dirty = true;
+                            }
+                        }
+                    });
 
                     let mut liq_pct = cfg.glass_liquidity * 100.0;
                     if labeled_slider_f32(ui, "Liquidity", &mut liq_pct, 0.0..=100.0, "%", 0)
@@ -2787,23 +2937,26 @@ impl GHelperApp {
                     {
                         dirty = true;
                     }
-                    ui.caption("Refracts the real desktop behind transparent glass (excludes window from OS capture).");
+                    ui.caption("Refracts desktop behind glass (excluded from OS capture).");
 
-                    if ui
-                        .add(
-                            Toggle::new(&mut cfg.glass_reduce_transparency)
-                                .label("Reduce Transparency"),
-                        )
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(Toggle::new(&mut cfg.glass_reduce_motion).label("Reduce Motion"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
+                    ui.grid(2, 8.0, |ui, c_idx| {
+                        if c_idx == 0 {
+                            if ui
+                                .add(Checkbox::new(
+                                    &mut cfg.glass_reduce_transparency,
+                                    "Low Transparency",
+                                ))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        } else if ui
+                            .add(Checkbox::new(&mut cfg.glass_reduce_motion, "Reduce Motion"))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
                 });
             } else {
                 section(ui, "Windows & Startup", |ui| {
@@ -2845,6 +2998,60 @@ impl GHelperApp {
                                 self.ctrl.set_run_at_startup_async(run_startup);
                             }
                         });
+                });
+
+                ui.space(2.0);
+
+                section(ui, "ASUS Background Services", |ui| {
+                    let svcs = self.ctrl.services_cache.lock().clone();
+                    let running = svcs.iter().filter(|s| s.running).count();
+                    let installed = svcs.iter().filter(|s| s.installed).count();
+
+                    ui.horizontal(|ui| {
+                        status_pill(
+                            ui,
+                            &format!("{running} running / {installed} installed"),
+                            if running == 0 { ROG_GREEN } else { ROG_AMBER },
+                        );
+                        if ui.add(Button::new("Refresh").small()).clicked() {
+                            self.ctrl.refresh_services();
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui.add(Button::new("Stop All").small()).clicked() {
+                            match services::stop_all_asus_services(true) {
+                                Ok(n) => {
+                                    self.service_feedback = format!("Stopped {n} ASUS service(s).");
+                                    self.ctrl.refresh_services();
+                                }
+                                Err(e) => self.service_feedback = e,
+                            }
+                        }
+                        if ui.add(Button::new("Start All").small()).clicked() {
+                            match services::start_all_asus_services(true) {
+                                Ok(n) => {
+                                    self.service_feedback = format!("Started {n} ASUS service(s).");
+                                    self.ctrl.refresh_services();
+                                }
+                                Err(e) => self.service_feedback = e,
+                            }
+                        }
+                        if !self.ctrl.is_admin
+                            && ui.add(Button::new("Relaunch Admin").small().prominent()).clicked()
+                            && services::relaunch_as_admin()
+                        {
+                            self.ctrl.request_quit();
+                        }
+                    });
+
+                    if !self.service_feedback.is_empty() {
+                        ui.styled_text(
+                            &self.service_feedback,
+                            TextStyle::new(ui.ctx.theme.caption_size),
+                            ROG_AMBER,
+                        );
+                    }
                 });
             }
         });
@@ -3155,56 +3362,6 @@ impl GHelperApp {
                     &tv_status,
                     TextStyle::new(ui.ctx.theme.caption_size),
                     ROG_CYAN,
-                );
-            }
-        });
-
-        // ASUS Background Services Manager
-        section(ui, "ASUS Background Services", |ui| {
-            let svcs = self.ctrl.services_cache.lock().clone();
-            let running = svcs.iter().filter(|s| s.running).count();
-            let installed = svcs.iter().filter(|s| s.installed).count();
-
-            ui.horizontal(|ui| {
-                status_pill(
-                    ui,
-                    &format!("{running} running / {installed} installed"),
-                    if running == 0 { ROG_GREEN } else { ROG_AMBER },
-                );
-                if ui.button("Stop All").clicked() {
-                    match services::stop_all_asus_services(true) {
-                        Ok(n) => {
-                            self.service_feedback = format!("Stopped {n} ASUS service(s).");
-                            self.ctrl.refresh_services();
-                        }
-                        Err(e) => self.service_feedback = e,
-                    }
-                }
-                if ui.button("Start All").clicked() {
-                    match services::start_all_asus_services(true) {
-                        Ok(n) => {
-                            self.service_feedback = format!("Started {n} ASUS service(s).");
-                            self.ctrl.refresh_services();
-                        }
-                        Err(e) => self.service_feedback = e,
-                    }
-                }
-                if ui.button("Refresh").clicked() {
-                    self.ctrl.refresh_services();
-                }
-                if !self.ctrl.is_admin
-                    && ui.prominent_button("Relaunch as Admin").clicked()
-                    && services::relaunch_as_admin()
-                {
-                    self.ctrl.request_quit();
-                }
-            });
-
-            if !self.service_feedback.is_empty() {
-                ui.styled_text(
-                    &self.service_feedback,
-                    TextStyle::new(ui.ctx.theme.caption_size),
-                    ROG_AMBER,
                 );
             }
         });
