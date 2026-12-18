@@ -1,6 +1,6 @@
 use crate::config::{
-    AuraMode, AuraSpeed, FirePalette, MatrixMode, MatrixTelemetrySource, OsBackdropMode,
-    PerformanceMode, TvWakeMethod,
+    AuraMode, AuraSpeed, CalibrationPattern, FirePalette, MatrixMode, MatrixTelemetrySource,
+    OsBackdropMode, PerformanceMode, TvWakeMethod,
 };
 use crate::controller::{Controller, UiSignal};
 use crate::hardware::controllers::{
@@ -1694,6 +1694,32 @@ impl GHelperApp {
             }
 
             match m_cfg.mode {
+                MatrixMode::AlignCalibration => {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.caption("Test Pattern:");
+                        for pat in CalibrationPattern::ALL {
+                            let active = m_cfg.calibration_pattern == pat;
+                            let btn = if active {
+                                Button::new(pat.label()).small().prominent()
+                            } else {
+                                Button::new(pat.label()).small()
+                            };
+                            if ui.add(btn).clicked() {
+                                m_cfg.calibration_pattern = pat;
+                                dirty = true;
+                            }
+                        }
+                    });
+                    let hint = match m_cfg.calibration_pattern {
+                        CalibrationPattern::Orientation => "Align ↑: Cyan UP arrow, red bottom bar, green right dot for mounting angle.",
+                        CalibrationPattern::Geometry => "Grid & Cross: Circular rim, R/G center crosshairs, and 4 quadrant dots to check bezel clipping.",
+                        CalibrationPattern::GammaRamp => "Gamma Ramp: 8 brightness steps (5%–100%) in White (top) and R/G/B bands (bottom).",
+                        CalibrationPattern::SparkTest => "Spark Dots: 4 brightness cols (25–100%) × 3 dot sizes (1-LED, 2-LED, cluster) — great for calibrating spark visibility.",
+                        CalibrationPattern::ColorBars => "Color Bars: Full-saturation RGBCMY spectrum + bottom white reference bar.",
+                    };
+                    ui.caption(hint);
+                }
                 MatrixMode::Fire => {
                     ui.separator();
                     ui.horizontal(|ui| {

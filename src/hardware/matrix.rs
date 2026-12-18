@@ -9,7 +9,9 @@
 //!   - 768-byte Bulk OUT write: 16 blocks × 48 bytes (16 R, 16 G, 16 B) for LEDs `1..=255` + 1 pad.
 //!   - Followed by 65-byte HID input ACK (`[0xEE, 0x40, 0x00, ...]`).
 
-use crate::config::{FirePalette, MatrixConfig, MatrixMode, MatrixTelemetrySource};
+use crate::config::{
+    CalibrationPattern, FirePalette, MatrixConfig, MatrixMode, MatrixTelemetrySource,
+};
 use crate::hardware::aura::{enumerate_asus_hid, HidEndpoint};
 use crate::hardware::sensors::SensorSnapshot;
 use chrono::Local;
@@ -1345,7 +1347,9 @@ impl MatrixRenderer {
 
                 let rgb = match cfg.mode {
                     MatrixMode::Off => [0.0; 3],
-                    MatrixMode::AlignCalibration => sample_align_calibration(ux, uy),
+                    MatrixMode::AlignCalibration => {
+                        sample_calibration_pattern(ux, uy, cfg.calibration_pattern)
+                    }
                     MatrixMode::StaticColor => p_col,
                     MatrixMode::Breathing => {
                         let pulse = 0.15 + 0.85 * (0.5 + 0.5 * (t * 2.2).sin());
@@ -1472,24 +1476,115 @@ impl MatrixRenderer {
     }
 }
 
-/// Calibration test pattern: white/cyan UP arrow (`uy < 0`), red bottom bar (`uy > 0`), green RIGHT dot (`ux > 0`).
-fn sample_align_calibration(ux: f32, uy: f32) -> [f32; 3] {
-    // Bottom red horizon bar
-    if uy > 0.55 && uy < 0.78 && ux.abs() < 0.55 {
-        return [1.0, 0.12, 0.12];
+/// Hardware calibration & photo test patterns for the 22×16 circular matrix.
+fn sample_calibration_pattern(ux: f32, uy: f32, pat: CalibrationPattern) -> [f32; 3] {
+    match pat {
+        CalibrationPattern::Orientation => {
+            // Bottom red horizon bar
+            if uy > 0.55 && uy < 0.78 && ux.abs() < 0.55 {
+                return [1.0, 0.12, 0.12];
+            }
+            // Right green marker dot
+            if (ux - 0.65).abs() < 0.16 && uy.abs() < 0.16 {
+                return [0.15, 1.0, 0.3];
+            }
+            // Vertical UP arrow shaft + head
+            if ux.abs() < 0.11 && uy > -0.78 && uy < 0.42 {
+                return [1.0, 1.0, 1.0];
+            }
+            if uy >= -0.82 && uy <= -0.22 && ux.abs() <= (uy + 0.85) * 0.95 {
+                return [0.22, 0.85, 1.0];
+            }
+            [0.03, 0.03, 0.05]
+        }
+        CalibrationPattern::Geometry => {
+            let r = (ux * ux + uy * uy).sqrt();
+            // Outer cyan circular border ring
+            if (0.83..=1.02).contains(&r) {
+                return [0.15, 0.88, 1.0];
+            }
+            // Center white hub
+            if r < 0.15 {
+                return [1.0, 1.0, 1.0];
+            }
+            // Horizontal (red) & vertical (green) center crosshairs
+            if uy.abs() < 0.075 {
+                return [1.0, 0.16, 0.16];
+            }
+            if ux.abs() < 0.075 {
+                return [0.18, 1.0, 0.35];
+            }
+            // Four colored quadrant dots to verify aspect ratio & rotation
+            let quads = [
+                (-0.46, -0.46, [1.0, 0.20, 0.90]), // TL: Magenta
+                (0.46, -0.46, [0.15, 0.95, 1.0]),  // TR: Cyan
+                (-0.46, 0.46, [1.0, 0.88, 0.15]),  // BL: Yellow
+                (0.46, 0.46, [0.22, 0.45, 1.0]),   // BR: Blue
+            ];
+            for (qx, qy, col) in quads {
+                if ((ux - qx).powi(2) + (uy - qy).powi(2)).sqrt() < 0.14 {
+                    return col;
+                }
+            }
+            [0.02, 0.02, 0.03]
+        }
+        CalibrationPattern::GammaRamp => {
+            const STEPS: [f32; 8] = [0.05, 0.10, 0.20, 0.35, 0.50, 0.70, 0.85, 1.00];
+            let idx = (((ux + 0.95) / 1.90) * 8.0).floor().clamp(0.0, 7.0) as usize;
+            let v = STEPS[idx];
+            if uy < -0.06 {
+                [v, v, v]
+            } else if uy < 0.28 {
+                [v, 0.0, 0.0]
+            } else if uy < 0.62 {
+                [0.0, v, 0.0]
+            } else {
+                [0.0, 0.0, v]
+            }
+        }
+        CalibrationPattern::SparkTest => {
+            const COLS: [(f32, f32); 4] = [
+                (-0.62, 0.25),
+                (-0.21, 0.50),
+                (0.21, 0.75),
+                (0.62, 1.00),
+            ];
+            const ROWS: [(f32, f32, [f32; 3]); 3] = [
+                (-0.50, 0.095, [1.0, 0.88, 0.45]), // Top row: 1-LED pinpoint, Warm Gold
+                (0.00, 0.155, [1.0, 1.0, 1.0]),    // Mid row: 2-LED dot, Pure White
+                (0.50, 0.225, [0.35, 0.92, 1.0]),  // Bot row: Bright cluster, Cyan
+            ];
+            let mut out = [0.0f32; 3];
+            for &(cx, bright) in &COLS {
+                for &(cy, rad, col) in &ROWS {
+                    let d = ((ux - cx).powi(2) + (uy - cy).powi(2)).sqrt();
+                    if d < rad {
+                        let k = (1.0 - (d / rad).powi(2)) * bright;
+                        out[0] = out[0].max(col[0] * k);
+                        out[1] = out[1].max(col[1] * k);
+                        out[2] = out[2].max(col[2] * k);
+                    }
+                }
+            }
+            out
+        }
+        CalibrationPattern::ColorBars => {
+            if uy > 0.62 {
+                return [1.0, 1.0, 1.0];
+            }
+            const BARS: [[f32; 3]; 7] = [
+                [1.0, 0.0, 0.0],   // Red
+                [1.0, 0.48, 0.0],  // Orange
+                [1.0, 0.95, 0.0],  // Yellow
+                [0.0, 1.0, 0.0],   // Green
+                [0.0, 0.95, 1.0],  // Cyan
+                [0.10, 0.30, 1.0], // Blue
+                [0.95, 0.0, 1.0],  // Magenta
+            ];
+            let idx = (((ux + 0.95) / 1.90) * 7.0).floor().clamp(0.0, 6.0) as usize;
+            BARS[idx]
+        }
     }
-    // Right green marker dot
-    if (ux - 0.65).abs() < 0.16 && uy.abs() < 0.16 {
-        return [0.15, 1.0, 0.3];
-    }
-    // Vertical UP arrow shaft + head
-    if ux.abs() < 0.11 && uy > -0.78 && uy < 0.42 {
-        return [1.0, 1.0, 1.0];
-    }
-    if uy >= -0.82 && uy <= -0.22 && ux.abs() <= (uy + 0.85) * 0.95 {
-        return [0.22, 0.85, 1.0];
-    }
-    [0.03, 0.03, 0.05]
 }
 
 fn sample_matrix_rain(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
@@ -1516,7 +1611,18 @@ fn sample_matrix_rain(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
 
 const FIRE_W: usize = 24;
 const FIRE_H: usize = 24;
-const MAX_FIRE_SPARKS: usize = 18;
+const MAX_FIRE_SPARKS: usize = 24;
+const FIRE_JETS: usize = 5;
+
+#[derive(Debug, Clone, Copy)]
+struct FireJet {
+    x: f32,
+    vx: f32,
+    width: f32,
+    power: f32,
+    target_power: f32,
+    timer: f32,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct FireSpark {
@@ -1532,26 +1638,47 @@ struct FireSpark {
 
 struct FireSim {
     heat: [[f32; FIRE_W]; FIRE_H],
+    jets: [FireJet; FIRE_JETS],
     sparks: Vec<FireSpark>,
     rng: u64,
     accum: f32,
     time: f32,
     wind: f32,
+    wind_target: f32,
+    wind_timer: f32,
 }
 
 impl FireSim {
     fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
+        Self::new_seeded(nanos ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn new_seeded(seed: u64) -> Self {
+        let rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+        let jets = [
+            FireJet { x: -0.62, vx: 0.15, width: 0.34, power: 0.9, target_power: 1.0, timer: 0.12 },
+            FireJet { x: -0.30, vx: -0.10, width: 0.36, power: 1.1, target_power: 1.2, timer: 0.25 },
+            FireJet { x: 0.00, vx: 0.08, width: 0.40, power: 1.2, target_power: 1.3, timer: 0.18 },
+            FireJet { x: 0.32, vx: -0.14, width: 0.36, power: 1.0, target_power: 0.8, timer: 0.34 },
+            FireJet { x: 0.64, vx: -0.12, width: 0.32, power: 0.85, target_power: 1.1, timer: 0.20 },
+        ];
         let mut sim = Self {
             heat: [[0.0; FIRE_W]; FIRE_H],
+            jets,
             sparks: Vec::with_capacity(MAX_FIRE_SPARKS),
-            rng: 0x9E37_79B9_7F4A_7C15,
+            rng,
             accum: 0.0,
             time: 0.0,
             wind: 0.0,
+            wind_target: 0.2,
+            wind_timer: 0.25,
         };
-        // Pre-warm the coal bed & flame column so the first frame is already burning
+        // Pre-warm the coal bed & roaring flame column so frame 0 is already alive
         let default_cfg = MatrixConfig::default();
-        for _ in 0..24 {
+        for _ in 0..32 {
             sim.step_fixed(1.0 / 32.0, &default_cfg);
         }
         sim
@@ -1580,39 +1707,101 @@ impl FireSim {
         }
     }
 
+    fn spawn_spark(&mut self, origin_x: f32, origin_y: f32, intensity: f32) {
+        if self.sparks.len() >= MAX_FIRE_SPARKS {
+            return;
+        }
+        let vx = (self.rand_f32() - 0.5) * 1.45 + self.wind * 0.38;
+        let vy = -(0.78 + self.rand_f32() * 0.68) * (0.80 + 0.32 * intensity);
+        let life = 0.60 + self.rand_f32() * 0.75;
+        let hue_offset = self.rand_f32();
+        let seed = self.rand_f32();
+        let sx = (origin_x + (self.rand_f32() - 0.5) * 0.20).clamp(-0.78, 0.78);
+        let sy = (origin_y + (self.rand_f32() - 0.5) * 0.16).clamp(0.38, 0.85);
+        self.sparks.push(FireSpark {
+            x: sx,
+            y: sy,
+            vx,
+            vy,
+            age: 0.0,
+            life,
+            hue_offset,
+            seed,
+        });
+    }
+
     fn step_fixed(&mut self, dt: f32, cfg: &MatrixConfig) {
         self.time += dt;
         let intensity = (cfg.fire_intensity_pct as f32 / 100.0).clamp(0.25, 1.15);
 
-        // Gentle shifting campfire draft
-        let target_wind =
-            (self.time * 0.9).sin() * 0.42 + (self.time * 2.3).cos() * 0.22;
-        self.wind = self.wind * 0.86 + target_wind * 0.14;
+        // 1. Stochastic wind gusts (non-periodic random walk)
+        self.wind_timer -= dt;
+        if self.wind_timer <= 0.0 {
+            self.wind_target = (self.rand_f32() * 2.0 - 1.0) * 1.15;
+            self.wind_timer = 0.20 + self.rand_f32() * 0.65;
+        }
+        self.wind = self.wind * 0.88 + self.wind_target * 0.12;
 
-        // 1. Seed bottom ember coal bed (rows 22..24) with mounded heat + random crackles
+        // 2. Update 5 independent roaming campfire jets & trigger crackling bursts
+        let mut burst_origins: [Option<f32>; FIRE_JETS] = [None; FIRE_JETS];
+        for ji in 0..FIRE_JETS {
+            self.jets[ji].timer -= dt;
+            self.jets[ji].x += self.jets[ji].vx * dt;
+            if self.jets[ji].x < -0.82 {
+                self.jets[ji].x = -0.82;
+                self.jets[ji].vx = self.jets[ji].vx.abs();
+            } else if self.jets[ji].x > 0.82 {
+                self.jets[ji].x = 0.82;
+                self.jets[ji].vx = -self.jets[ji].vx.abs();
+            }
+            if self.jets[ji].timer <= 0.0 {
+                let r1 = self.rand_f32();
+                let r2 = self.rand_f32();
+                let r3 = self.rand_f32();
+                let r4 = self.rand_f32();
+                let jet = &mut self.jets[ji];
+                jet.target_power = 0.35 + r1 * 1.25;
+                jet.width = 0.22 + r2 * 0.26;
+                jet.vx = (r3 - 0.5) * 0.70;
+                jet.timer = 0.12 + r4 * 0.52;
+                if jet.target_power > 1.12 {
+                    burst_origins[ji] = Some(jet.x);
+                }
+            }
+            self.jets[ji].power =
+                self.jets[ji].power * 0.72 + self.jets[ji].target_power * 0.28;
+        }
+
+        // 3. Seed wide ember coal bed (bottom 2 rows) from roaming jets + random crackles
         for y in (FIRE_H - 2)..FIRE_H {
             for x in 0..FIRE_W {
                 let ux = (x as f32 / (FIRE_W - 1) as f32) * 2.0 - 1.0;
-                let mound = (1.0 - (ux * 0.95).powi(2)).max(0.0).powf(0.65);
-                let pulse = 0.72 + 0.28 * (self.time * 5.2 + ux * 4.1).sin();
+                let mound = 0.42 + 0.58 * (1.0 - (ux * 0.88).powi(2)).max(0.0).powf(0.45);
+                let mut jet_sum = 0.0f32;
+                for jet in &self.jets {
+                    let d = (ux - jet.x) / jet.width;
+                    jet_sum += (-d * d * 1.8).exp() * jet.power;
+                }
                 let r = self.rand_f32();
-                let crackle = if r > 0.93 {
-                    1.15 + self.rand_f32() * 0.35
+                let crackle = if r > 0.90 {
+                    1.20 + self.rand_f32() * 0.40
                 } else {
-                    0.78 + r * 0.34
+                    0.75 + r * 0.40
                 };
-                let target = (mound * pulse * crackle * (0.68 + 0.45 * intensity)).clamp(0.0, 1.45);
-                self.heat[y][x] = self.heat[y][x] * 0.45 + target * 0.55;
+                let target = (mound * (0.45 + 0.55 * jet_sum) * crackle * (0.78 + 0.48 * intensity))
+                    .clamp(0.0, 1.55);
+                self.heat[y][x] = self.heat[y][x] * 0.35 + target * 0.65;
             }
         }
 
-        // 2. Buoyant upward convection with wind-biased 3-tap diffusion & flame cutouts
+        // 4. Buoyant upward convection: tall flames (~75-85% of display) + chaotic tongues
         let mut next = self.heat;
         for y in 0..(FIRE_H - 2) {
             let h_frac = 1.0 - (y as f32 / (FIRE_H - 1) as f32);
             for x in 0..FIRE_W {
                 let ux = (x as f32 / (FIRE_W - 1) as f32) * 2.0 - 1.0;
-                let drift = self.wind * (0.4 + h_frac * 0.9);
+                let wiggle = (self.rand_f32() - 0.5) * 0.90;
+                let drift = self.wind * (0.35 + h_frac * 0.95) + wiggle;
                 let src_xf = (x as f32 - drift).clamp(0.0, (FIRE_W - 1) as f32);
                 let sx0 = src_xf.floor() as usize;
                 let sx1 = (sx0 + 1).min(FIRE_W - 1);
@@ -1623,24 +1812,28 @@ impl FireSim {
                 let left = self.heat[y + 1][sx0.saturating_sub(1)];
                 let right = self.heat[y + 1][(sx1 + 1).min(FIRE_W - 1)];
 
-                let advected = below * 0.52 + below2 * 0.24 + (left + right) * 0.12;
-                let edge_cool = ux.abs().powf(2.1) * 0.11;
+                let advected = below * 0.64 + below2 * 0.20 + (left + right) * 0.08;
+                let edge_cool = ux.abs().powf(2.4) * 0.036;
                 let turb = self.rand_f32();
-                // Occasional turbulent pocket creates licking/detaching flame tongues
-                let cut = if turb < 0.12 { 0.14 } else { 0.0 };
-                let cool = (0.042 + 0.058 * h_frac + edge_cool + cut + turb * 0.045)
-                    / (0.55 + 0.55 * intensity);
-                next[y][x] = (advected - cool).clamp(0.0, 1.35);
+                // Chaotic turbulent bites carve jagged, independent flame tips
+                let bite = if turb < 0.16 {
+                    0.06 + self.rand_f32() * 0.10
+                } else {
+                    0.0
+                };
+                let cool = (0.014 + 0.030 * h_frac + edge_cool + bite + turb * 0.025)
+                    / (0.58 + 0.55 * intensity);
+                next[y][x] = (advected - cool).clamp(0.0, 1.45);
             }
         }
         self.heat = next;
 
-        // 3. Update & emit shooting campfire sparks
+        // 5. Update & emit bright shooting sparks
         for sp in &mut self.sparks {
             sp.age += dt;
-            sp.vx = sp.vx * 0.975 + self.wind * 0.35 * dt;
-            sp.vy = (sp.vy * 0.985 - 0.15 * dt).clamp(-2.4, -0.55);
-            let flutter = (sp.age * 11.5 + sp.seed * 6.28).sin() * 0.22;
+            sp.vx = sp.vx * 0.975 + self.wind * 0.40 * dt;
+            sp.vy = (sp.vy * 0.988 - 0.12 * dt).clamp(-2.1, -0.55);
+            let flutter = (sp.age * 13.0 + sp.seed * 6.28).sin() * 0.28;
             sp.x += (sp.vx + flutter) * dt;
             sp.y += sp.vy * dt;
         }
@@ -1648,32 +1841,16 @@ impl FireSim {
             .retain(|sp| sp.age < sp.life && sp.y > -1.25 && sp.x.abs() < 1.25);
 
         if cfg.fire_sparks_enabled {
-            let spawn_chance = 0.26 * intensity;
-            if self.sparks.len() < MAX_FIRE_SPARKS && self.rand_f32() < spawn_chance {
-                let burst = if self.rand_f32() > 0.72 { 2 } else { 1 };
-                let origin_x = (self.rand_f32() - 0.5) * 1.15;
-                for _ in 0..burst {
-                    if self.sparks.len() >= MAX_FIRE_SPARKS {
-                        break;
-                    }
-                    let vx = (self.rand_f32() - 0.5) * 1.15 + self.wind * 0.3;
-                    let vy = -(1.05 + self.rand_f32() * 1.15) * (0.75 + 0.35 * intensity);
-                    let life = 0.48 + self.rand_f32() * 0.68;
-                    let hue_offset = self.rand_f32();
-                    let seed = self.rand_f32();
-                    let sx = (origin_x + (self.rand_f32() - 0.5) * 0.18).clamp(-0.75, 0.75);
-                    let sy = 0.74 + self.rand_f32() * 0.16;
-                    self.sparks.push(FireSpark {
-                        x: sx,
-                        y: sy,
-                        vx,
-                        vy,
-                        age: 0.0,
-                        life,
-                        hue_offset,
-                        seed,
-                    });
+            for bx in burst_origins.into_iter().flatten() {
+                let count = 1 + (self.next_u32() % 2) as usize;
+                for _ in 0..count {
+                    self.spawn_spark(bx, 0.58, intensity);
                 }
+            }
+            if self.sparks.len() < MAX_FIRE_SPARKS && self.rand_f32() < (0.34 * intensity) {
+                let ox = (self.rand_f32() - 0.5) * 1.25;
+                let oy = 0.45 + self.rand_f32() * 0.35;
+                self.spawn_spark(ox, oy, intensity);
             }
         } else {
             self.sparks.clear();
@@ -1692,7 +1869,7 @@ impl FireSim {
 
         let top = self.heat[y0][x0] * (1.0 - tx) + self.heat[y0][x1] * tx;
         let bot = self.heat[y1][x0] * (1.0 - tx) + self.heat[y1][x1] * tx;
-        (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.35)
+        (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.45)
     }
 
     fn sample(&self, ux: f32, uy: f32, t: f32, cfg: &MatrixConfig) -> [f32; 3] {
@@ -1704,45 +1881,52 @@ impl FireSim {
         if cfg.fire_sparks_enabled {
             for sp in &self.sparks {
                 let life_left = (1.0 - sp.age / sp.life).clamp(0.0, 1.0);
-                let twinkle = 0.55 + 0.45 * (sp.age * 24.0 + sp.seed * 12.0).sin().abs();
-                let d_head = ((ux - sp.x).powi(2) + (uy - sp.y).powi(2)).sqrt();
-                // Short glowing trail behind rising spark
-                let tx = sp.x - sp.vx * 0.055;
-                let ty = sp.y - sp.vy * 0.055;
-                let d_tail = ((ux - tx).powi(2) + (uy - ty).powi(2)).sqrt();
+                // Stay at full brilliance for ~67% of flight so sparks pop on physical LEDs
+                let fade = (life_left * 3.0).clamp(0.0, 1.0);
+                let twinkle = 0.72 + 0.28 * (sp.age * 26.0 + sp.seed * 12.0).sin().abs();
 
-                let head_glow = (1.0 - d_head / 0.14).max(0.0).powf(2.0) * life_left * twinkle;
-                let tail_glow = (1.0 - d_tail / 0.12).max(0.0).powf(2.2) * life_left * 0.48;
-                let contrib = head_glow + tail_glow;
+                let d_head = ((ux - sp.x).powi(2) + (uy - sp.y).powi(2)).sqrt();
+                let t1x = sp.x - sp.vx * 0.075;
+                let t1y = sp.y - sp.vy * 0.075;
+                let d_tail1 = ((ux - t1x).powi(2) + (uy - t1y).powi(2)).sqrt();
+                let t2x = sp.x - sp.vx * 0.15;
+                let t2y = sp.y - sp.vy * 0.15;
+                let d_tail2 = ((ux - t2x).powi(2) + (uy - t2y).powi(2)).sqrt();
+
+                let head_glow =
+                    (1.0 - (d_head / 0.22).powf(1.35)).max(0.0) * 1.55 * fade * twinkle;
+                let tail1 = (1.0 - (d_tail1 / 0.16).powf(1.5)).max(0.0) * 0.65 * fade;
+                let tail2 = (1.0 - (d_tail2 / 0.15).powf(1.6)).max(0.0) * 0.32 * fade;
+                let contrib = head_glow + tail1 + tail2;
                 if contrib > spark_glow {
                     spark_hue = sp.hue_offset;
                 }
                 spark_glow += contrib;
             }
         }
-        let spark_glow = spark_glow.clamp(0.0, 1.35);
+        let spark_glow = spark_glow.clamp(0.0, 1.5);
 
         match cfg.fire_palette {
             FirePalette::Classic => {
-                let h = heat.clamp(0.0, 1.1);
-                let base_r = (h * 1.45).min(1.0);
-                let base_g = ((h - 0.30).max(0.0) * 1.35).min(1.0);
-                let base_b = ((h - 0.74).max(0.0) * 1.9).min(1.0);
+                let h = heat.clamp(0.0, 1.15);
+                let base_r = (h * 1.48).min(1.0);
+                let base_g = ((h - 0.26).max(0.0) * 1.38).min(1.0);
+                let base_b = ((h - 0.72).max(0.0) * 1.9).min(1.0);
                 [
                     (base_r + spark_glow * 1.0).clamp(0.0, 1.0),
-                    (base_g + spark_glow * 0.82).clamp(0.0, 1.0),
-                    (base_b + spark_glow * 0.38).clamp(0.0, 1.0),
+                    (base_g + spark_glow * 0.92).clamp(0.0, 1.0),
+                    (base_b + spark_glow * 0.55).clamp(0.0, 1.0),
                 ]
             }
             FirePalette::TwoColor => {
                 let c1 = rgb_u8_to_f32(cfg.fire_color_base);
                 let c2 = rgb_u8_to_f32(cfg.fire_color_tip);
                 let h = heat.clamp(0.0, 1.15);
-                let body = if h <= 0.48 {
-                    let k = (h / 0.48).powf(0.85);
+                let body = if h <= 0.45 {
+                    let k = (h / 0.45).powf(0.82);
                     [c1[0] * k, c1[1] * k, c1[2] * k]
                 } else {
-                    let k = ((h - 0.48) / 0.52).clamp(0.0, 1.0);
+                    let k = ((h - 0.45) / 0.55).clamp(0.0, 1.0);
                     let hot = ((h - 0.86) / 0.29).clamp(0.0, 0.55);
                     [
                         (c1[0] * (1.0 - k) + c2[0] * k) * (1.0 - hot) + hot,
@@ -1750,9 +1934,9 @@ impl FireSim {
                         (c1[2] * (1.0 - k) + c2[2] * k) * (1.0 - hot) + hot,
                     ]
                 };
-                let sp_r = c2[0] * 0.65 + 0.35;
-                let sp_g = c2[1] * 0.65 + 0.35;
-                let sp_b = c2[2] * 0.65 + 0.35;
+                let sp_r = c2[0] * 0.5 + 0.5;
+                let sp_g = c2[1] * 0.5 + 0.5;
+                let sp_b = c2[2] * 0.5 + 0.5;
                 [
                     (body[0] + spark_glow * sp_r).clamp(0.0, 1.0),
                     (body[1] + spark_glow * sp_g).clamp(0.0, 1.0),
@@ -1763,13 +1947,13 @@ impl FireSim {
                 let h = heat.clamp(0.0, 1.15);
                 let hue = (t * 0.24 + ux * 0.28 + height * 0.52).rem_euclid(1.0);
                 let sat = (1.0 - ((h - 0.78).max(0.0) * 1.1)).clamp(0.35, 1.0);
-                let val = (h * 1.25).clamp(0.0, 1.0);
+                let val = (h * 1.28).clamp(0.0, 1.0);
                 let body = hsv_to_rgb(hue, sat, val);
-                let sp_rgb = hsv_to_rgb((t * 0.35 + spark_hue).rem_euclid(1.0), 0.75, 1.0);
+                let sp_rgb = hsv_to_rgb((t * 0.35 + spark_hue).rem_euclid(1.0), 0.65, 1.0);
                 [
-                    (body[0] + spark_glow * sp_rgb[0]).clamp(0.0, 1.0),
-                    (body[1] + spark_glow * sp_rgb[1]).clamp(0.0, 1.0),
-                    (body[2] + spark_glow * sp_rgb[2]).clamp(0.0, 1.0),
+                    (body[0] + spark_glow * (sp_rgb[0] * 0.65 + 0.35)).clamp(0.0, 1.0),
+                    (body[1] + spark_glow * (sp_rgb[1] * 0.65 + 0.35)).clamp(0.0, 1.0),
+                    (body[2] + spark_glow * (sp_rgb[2] * 0.65 + 0.35)).clamp(0.0, 1.0),
                 ]
             }
         }
@@ -2362,12 +2546,12 @@ mod tests {
 
     #[test]
     fn fire_sim_crackles_and_emits_rising_sparks() {
-        let mut sim = FireSim::new();
+        let mut sim = FireSim::new_seeded(0x1234_5678_9ABC_DEF1);
         let cfg = MatrixConfig {
             enabled: true,
             mode: MatrixMode::Fire,
             fire_sparks_enabled: true,
-            fire_intensity_pct: 90,
+            fire_intensity_pct: 80,
             ..Default::default()
         };
         let f0 = sim.sample(0.0, 0.2, 0.0, &cfg);
@@ -2376,6 +2560,17 @@ mod tests {
         }
         let f1 = sim.sample(0.0, 0.2, 2.0, &cfg);
         assert_ne!(f0, f1, "campfire simulation should evolve dynamically");
+
+        // Flames must reach well into the mid-display (uy = 0.0)
+        let mid_avg: f32 = [-0.45, -0.2, 0.0, 0.2, 0.45]
+            .iter()
+            .map(|&ux| sim.sample(ux, 0.0, 2.0, &cfg)[0])
+            .sum::<f32>()
+            / 5.0;
+        assert!(
+            mid_avg > 0.30,
+            "campfire should fill mid-display brightly: mid_avg={mid_avg}"
+        );
 
         let bot = sim.sample(0.0, 0.85, 2.0, &cfg);
         let top = sim.sample(0.0, -0.85, 2.0, &cfg);
@@ -2391,6 +2586,46 @@ mod tests {
             sim.sparks.iter().all(|s| s.vy < 0.0),
             "all shooting sparks must travel upward (vy < 0)"
         );
+        let sp = sim
+            .sparks
+            .iter()
+            .find(|s| s.age < s.life * 0.65)
+            .copied()
+            .unwrap_or(sim.sparks[0]);
+        let sp_px = sim.sample(sp.x, sp.y, 2.0, &cfg);
+        let sp_max = sp_px[0].max(sp_px[1]).max(sp_px[2]);
+        assert!(
+            sp_max >= 0.85,
+            "active spark must illuminate its position brightly, got {sp_px:?}"
+        );
+    }
+
+    #[test]
+    fn calibration_patterns_render_distinct_nonempty_frames() {
+        let mut renderer = MatrixRenderer::new();
+        let mut frames = Vec::new();
+        for pat in CalibrationPattern::ALL {
+            let cfg = MatrixConfig {
+                enabled: true,
+                mode: MatrixMode::AlignCalibration,
+                calibration_pattern: pat,
+                brightness_pct: 100,
+                ..Default::default()
+            };
+            let grid = renderer.render_grid(&cfg, &SensorSnapshot::default());
+            let lit = grid
+                .iter()
+                .flatten()
+                .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
+                .count();
+            assert!(lit > 10, "calibration pattern {pat:?} should light LEDs, got {lit}");
+            frames.push(grid);
+        }
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                assert_ne!(frames[i], frames[j], "patterns {i} and {j} must be distinct");
+            }
+        }
     }
 
     #[test]

@@ -425,6 +425,35 @@ impl MatrixTelemetrySource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalibrationPattern {
+    Orientation,
+    Geometry,
+    GammaRamp,
+    SparkTest,
+    ColorBars,
+}
+
+impl CalibrationPattern {
+    pub const ALL: [CalibrationPattern; 5] = [
+        CalibrationPattern::Orientation,
+        CalibrationPattern::Geometry,
+        CalibrationPattern::GammaRamp,
+        CalibrationPattern::SparkTest,
+        CalibrationPattern::ColorBars,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CalibrationPattern::Orientation => "Align ↑",
+            CalibrationPattern::Geometry => "Grid & Cross",
+            CalibrationPattern::GammaRamp => "Gamma Ramp",
+            CalibrationPattern::SparkTest => "Spark Dots",
+            CalibrationPattern::ColorBars => "Color Bars",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FirePalette {
     Classic,
     TwoColor,
@@ -464,6 +493,7 @@ pub struct MatrixConfig {
     pub fire_color_tip: [u8; 3],
     pub fire_sparks_enabled: bool,
     pub fire_intensity_pct: u8,
+    pub calibration_pattern: CalibrationPattern,
     pub telemetry_source: MatrixTelemetrySource,
     pub custom_text: String,
     pub media_path: String,
@@ -493,6 +523,7 @@ impl Default for MatrixConfig {
             fire_color_tip: [255, 220, 75],
             fire_sparks_enabled: true,
             fire_intensity_pct: 75,
+            calibration_pattern: CalibrationPattern::Orientation,
             telemetry_source: MatrixTelemetrySource::Cycle,
             custom_text: "9800X3D".to_string(),
             media_path: String::new(),
