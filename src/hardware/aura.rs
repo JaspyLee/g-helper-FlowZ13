@@ -1,7 +1,7 @@
 //! Native USB HID control for ASUS Motherboard AURA LED Controller (`VID_0B05&PID_19AF`).
 //! Uses the ASUS Aura USB `0xEC` 65-byte HID output report protocol (no Armoury Crate / LightingService needed).
 
-use crate::config::{AuraMode, AuraRyuoStyle, AuraSpeed};
+use crate::config::{AuraMode, AuraRyuoStyle, AuraSpeed, MatrixMode};
 use crate::hardware::matrix::{
     physical_led_norm, rotate_to_upright, LED_MAP, MATRIX_COLS, MATRIX_ROWS,
 };
@@ -823,9 +823,11 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 /// and synthesizes smoothed, dynamically complemented per-LED Aura ARGB frames.
 pub struct RyuoAuraSyncState {
     sectors: [[f32; 3]; 12],
+    slow_sector_luma: [f32; 12],
     dom_rgb: [f32; 3],
     energy: f32,
     mean_luma: f32,
+    slow_mean_luma: f32,
     initialized: bool,
 }
 
@@ -839,9 +841,11 @@ impl RyuoAuraSyncState {
     pub fn new() -> Self {
         Self {
             sectors: [[0.0; 3]; 12],
+            slow_sector_luma: [0.0; 12],
             dom_rgb: [0.0; 3],
             energy: 0.0,
             mean_luma: 0.0,
+            slow_mean_luma: 0.0,
             initialized: false,
         }
     }
@@ -853,6 +857,7 @@ impl RyuoAuraSyncState {
         rotation_deg: i32,
         flip_h: bool,
         matrix_active: bool,
+        matrix_mode: MatrixMode,
         style: AuraRyuoStyle,
         speed: AuraSpeed,
         brightness_pct: u8,
@@ -873,13 +878,16 @@ impl RyuoAuraSyncState {
         };
 
         let mut target_sectors = [[0.0f32; 3]; 12];
+        let mut target_sec_luma = [0.0f32; 12];
         let mut target_dom = [0.0f32; 3];
         let mut target_mean_luma = 0.0f32;
         let mut target_energy = 0.0f32;
+        let is_fire = matrix_active && matrix_mode == MatrixMode::Fire;
 
         if matrix_active {
             let mut sec_sum = [[0.0f32; 3]; 12];
             let mut sec_w = [0.0f32; 12];
+            let mut sec_luma_sum = [0.0f32; 12];
             let mut sec_peak_rgb = [[0.0f32; 3]; 12];
             let mut sec_peak_luma = [0.0f32; 12];
             let mut sec_lit = [0usize; 12];
@@ -914,6 +922,7 @@ impl RyuoAuraSyncState {
                     sec_sum[sec][1] += gf * w;
                     sec_sum[sec][2] += bf * w;
                     sec_w[sec] += w;
+                    sec_luma_sum[sec] += luma;
                     sec_total[sec] += 1;
                     if luma > 0.08 {
                         sec_lit[sec] += 1;
@@ -937,19 +946,24 @@ impl RyuoAuraSyncState {
                 }
             }
 
+            let (dens_mul, peak_blend) = if is_fire { (2.8, 0.22) } else { (3.2, 0.36) };
             for s in 0..12 {
+                if sec_total[s] > 0 {
+                    target_sec_luma[s] = (sec_luma_sum[s] / sec_total[s] as f32).clamp(0.0, 1.0);
+                }
                 if sec_lit[s] == 0 {
                     target_sectors[s] = [0.0; 3];
                 } else {
                     let inv = 1.0 / sec_w[s].max(1e-4);
                     let avg = [sec_sum[s][0] * inv, sec_sum[s][1] * inv, sec_sum[s][2] * inv];
-                    let density = ((sec_lit[s] as f32 / sec_total[s].max(1) as f32) * 4.5).clamp(0.0, 1.0);
+                    let density =
+                        ((sec_lit[s] as f32 / sec_total[s].max(1) as f32) * dens_mul).clamp(0.0, 1.0);
                     let peak_scaled = [
                         sec_peak_rgb[s][0] * density,
                         sec_peak_rgb[s][1] * density,
                         sec_peak_rgb[s][2] * density,
                     ];
-                    target_sectors[s] = lerp_rgb(avg, peak_scaled, 0.48);
+                    target_sectors[s] = lerp_rgb(avg, peak_scaled, peak_blend);
                 }
             }
 
@@ -973,11 +987,12 @@ impl RyuoAuraSyncState {
             if !self.initialized {
                 tgt
             } else {
-                let a = if tgt > cur {
-                    (base_alpha * 2.2).min(0.95)
+                let (att, rel) = if is_fire {
+                    ((base_alpha * 1.9).min(0.96), (base_alpha * 1.65).min(0.92))
                 } else {
-                    base_alpha * 0.72
+                    ((base_alpha * 1.55).min(0.95), (base_alpha * 1.25).min(0.88))
                 };
+                let a = if tgt > cur { att } else { rel };
                 cur + (tgt - cur) * a
             }
         };
@@ -986,11 +1001,21 @@ impl RyuoAuraSyncState {
             for ch in 0..3 {
                 self.sectors[s][ch] = env_step(self.sectors[s][ch], target_sectors[s][ch]);
             }
+            self.slow_sector_luma[s] = if !self.initialized {
+                target_sec_luma[s]
+            } else {
+                self.slow_sector_luma[s] + (target_sec_luma[s] - self.slow_sector_luma[s]) * 0.09
+            };
         }
         for ch in 0..3 {
             self.dom_rgb[ch] = env_step(self.dom_rgb[ch], target_dom[ch]);
         }
         self.mean_luma = env_step(self.mean_luma, target_mean_luma);
+        self.slow_mean_luma = if !self.initialized {
+            target_mean_luma
+        } else {
+            self.slow_mean_luma + (target_mean_luma - self.slow_mean_luma) * 0.08
+        };
         self.energy = env_step(self.energy, target_energy);
         self.initialized = true;
 
@@ -1008,12 +1033,18 @@ impl RyuoAuraSyncState {
         let comp_v = dv.max(self.energy * 0.85).clamp(0.0, 1.0);
         let comp_rgb = hsv_to_rgb_f32(comp_h, comp_s, comp_v);
 
-        let flash_boost = ((self.mean_luma - 0.38) / 0.45).clamp(0.0, 1.0);
+        let flash_boost = if matrix_mode == MatrixMode::Lightning {
+            ((target_mean_luma - 0.38) / 0.42).clamp(0.0, 1.0)
+        } else {
+            ((target_mean_luma - self.slow_mean_luma - 0.18) / 0.28).clamp(0.0, 1.0)
+        };
+        let glob_delta = target_mean_luma - self.slow_mean_luma;
         let drift = match speed {
             AuraSpeed::Slow => 0.45,
             AuraSpeed::Normal => 0.95,
             AuraSpeed::Fast => 1.85,
         };
+        let floor_k = if is_fire { 0.06 } else { 0.18 };
 
         (0..led_count)
             .map(|i| {
@@ -1022,23 +1053,30 @@ impl RyuoAuraSyncState {
                 let s1 = (s0 + 1) % 12;
                 let frac = pos.fract();
                 let raw_sec = lerp_rgb(self.sectors[s0], self.sectors[s1], frac);
+                let sec_delta = (target_sec_luma[s0] - self.slow_sector_luma[s0]) * (1.0 - frac)
+                    + (target_sec_luma[s1] - self.slow_sector_luma[s1]) * frac;
                 let (sh, ss, sv) = rgb_to_hsv(raw_sec[0], raw_sec[1], raw_sec[2]);
-                let sec_rgb = if sv > 0.02 {
-                    hsv_to_rgb_f32(sh, (ss * 1.15).min(1.0), sv.powf(0.80))
+                let live_v = if is_fire {
+                    sv
+                } else {
+                    (sv * (1.0 + sec_delta * 2.0)).clamp(0.0, 1.0)
+                };
+                let sec_rgb = if live_v > 0.02 {
+                    hsv_to_rgb_f32(sh, (ss * 1.15).min(1.0), live_v)
                 } else {
                     raw_sec
                 };
                 let phase = (i as f32 / 12.0) * std::f32::consts::TAU;
 
-                let rgb = match style {
+                let mut rgb = match style {
                     AuraRyuoStyle::Harmony => {
                         let wave = 0.5 + 0.5 * (phase - t_secs * drift).sin();
                         let accent_w = ((wave - 0.56) / 0.20).clamp(0.0, 1.0)
                             * (1.0 - flash_boost * 0.80);
                         let floor = [
-                            sec_rgb[0].max(self.dom_rgb[0] * 0.18),
-                            sec_rgb[1].max(self.dom_rgb[1] * 0.18),
-                            sec_rgb[2].max(self.dom_rgb[2] * 0.18),
+                            sec_rgb[0].max(self.dom_rgb[0] * floor_k),
+                            sec_rgb[1].max(self.dom_rgb[1] * floor_k),
+                            sec_rgb[2].max(self.dom_rgb[2] * floor_k),
                         ];
                         let mixed = lerp_hsv_vibrant(floor, comp_rgb, accent_w);
                         let flash_col = [
@@ -1049,16 +1087,16 @@ impl RyuoAuraSyncState {
                         lerp_rgb(mixed, flash_col, flash_boost * 0.55)
                     }
                     AuraRyuoStyle::SpatialRing => {
-                        let sat_sec = if sv > 0.02 {
-                            hsv_to_rgb_f32(sh, (ss * 1.25).min(1.0), sv.powf(0.82))
+                        let sat_sec = if live_v > 0.02 {
+                            hsv_to_rgb_f32(sh, (ss * 1.25).min(1.0), live_v)
                         } else {
                             sec_rgb
                         };
                         let base = if self.energy > 0.05 {
                             [
-                                sat_sec[0].max(self.dom_rgb[0] * 0.18),
-                                sat_sec[1].max(self.dom_rgb[1] * 0.18),
-                                sat_sec[2].max(self.dom_rgb[2] * 0.18),
+                                sat_sec[0].max(self.dom_rgb[0] * floor_k),
+                                sat_sec[1].max(self.dom_rgb[1] * floor_k),
+                                sat_sec[2].max(self.dom_rgb[2] * floor_k),
                             ]
                         } else {
                             sat_sec
@@ -1076,7 +1114,7 @@ impl RyuoAuraSyncState {
                         } else {
                             ((sh + 0.50).rem_euclid(1.0), ss.max(0.88).min(1.0))
                         };
-                        let cv = sv.max(self.energy * 0.68).clamp(0.0, 1.0);
+                        let cv = live_v.max(self.energy * if is_fire { 0.35 } else { 0.68 }).clamp(0.0, 1.0);
                         let local_comp = hsv_to_rgb_f32(ch, cs, cv);
                         let wave = 0.15 + 0.14 * (phase - t_secs * drift).sin();
                         let mixed = lerp_hsv_vibrant(local_comp, comp_rgb, wave.clamp(0.05, 0.32));
@@ -1088,6 +1126,32 @@ impl RyuoAuraSyncState {
                         lerp_rgb(mixed, flash_col, flash_boost * 0.55)
                     }
                 };
+
+                if is_fire && self.energy > 0.05 {
+                    let f_idx = i as f32;
+                    let crackle_a = (t_secs * (3.8 * drift) + f_idx * 1.93).sin();
+                    let crackle_b = (t_secs * (7.3 * drift) - f_idx * 2.71).sin();
+                    let crackle_c = (t_secs * (12.9 * drift) + f_idx * 4.17).sin();
+                    let spark_flare = if crackle_c > 0.72 && crackle_b > 0.25 {
+                        0.25
+                    } else {
+                        0.0
+                    };
+                    let fire_flicker = (0.58
+                        + 0.24 * crackle_a
+                        + 0.19 * crackle_b
+                        + 0.16 * crackle_c
+                        + sec_delta * 3.2
+                        + glob_delta * 2.4
+                        + spark_flare)
+                        .clamp(0.16, 1.38);
+
+                    let (fh, fs, fv) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+                    let h_shift = ((fire_flicker - 0.62) * 0.045).clamp(-0.025, 0.035);
+                    let new_h = (fh + h_shift).rem_euclid(1.0);
+                    let new_v = (fv * fire_flicker).clamp(0.0, 1.0);
+                    rgb = hsv_to_rgb_f32(new_h, fs, new_v);
+                }
 
                 quantize_led(rgb, bright, saturation_pct, hyper_sat)
             })
@@ -1239,6 +1303,7 @@ mod tests {
             225,
             false,
             true,
+            MatrixMode::StaticColor,
             AuraRyuoStyle::SpatialRing,
             AuraSpeed::Normal,
             100,
@@ -1259,6 +1324,7 @@ mod tests {
             225,
             false,
             true,
+            MatrixMode::StaticColor,
             AuraRyuoStyle::Complementary,
             AuraSpeed::Normal,
             100,
@@ -1279,6 +1345,7 @@ mod tests {
             225,
             false,
             true,
+            MatrixMode::StaticColor,
             AuraRyuoStyle::Harmony,
             AuraSpeed::Normal,
             100,
@@ -1292,6 +1359,7 @@ mod tests {
             225,
             false,
             true,
+            MatrixMode::StaticColor,
             AuraRyuoStyle::Harmony,
             AuraSpeed::Normal,
             50,
@@ -1305,6 +1373,7 @@ mod tests {
             225,
             false,
             true,
+            MatrixMode::StaticColor,
             AuraRyuoStyle::Harmony,
             AuraSpeed::Normal,
             0,
@@ -1332,6 +1401,7 @@ mod tests {
             225,
             false,
             true,
+            MatrixMode::Lightning,
             AuraRyuoStyle::Harmony,
             AuraSpeed::Fast,
             100,
@@ -1353,6 +1423,7 @@ mod tests {
                 225,
                 false,
                 false,
+                MatrixMode::Lightning,
                 AuraRyuoStyle::Harmony,
                 AuraSpeed::Fast,
                 100,
@@ -1367,6 +1438,7 @@ mod tests {
             225,
             false,
             false,
+            MatrixMode::Lightning,
             AuraRyuoStyle::Harmony,
             AuraSpeed::Fast,
             100,
@@ -1379,6 +1451,87 @@ mod tests {
         assert!(
             peak_decayed < 30,
             "Turning RYUO matrix off should fade synced LEDs dark: peak={peak_decayed}"
+        );
+    }
+
+    #[test]
+    fn ryuo_sync_fire_mode_produces_pronounced_flicker_variation() {
+        let mut fire_grid = [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];
+        for r in 0..MATRIX_ROWS {
+            for c in 0..MATRIX_COLS {
+                if LED_MAP[r][c] > 0 {
+                    fire_grid[r][c] = [255, 110, 15];
+                }
+            }
+        }
+
+        let mut fire_sync = RyuoAuraSyncState::new();
+        let mut led0_series = Vec::new();
+        let mut max_spatial_spread = 0u8;
+        for step in 0..24 {
+            let t = step as f32 * 0.04;
+            let frame = fire_sync.render_frame(
+                &fire_grid,
+                225,
+                false,
+                true,
+                MatrixMode::Fire,
+                AuraRyuoStyle::SpatialRing,
+                AuraSpeed::Normal,
+                100,
+                75,
+                false,
+                t,
+                16,
+            );
+            let luma: Vec<u8> = frame
+                .iter()
+                .map(|p| p[0].max(p[1]).max(p[2]))
+                .collect();
+            let lo = *luma.iter().min().unwrap_or(&0);
+            let hi = *luma.iter().max().unwrap_or(&0);
+            max_spatial_spread = max_spatial_spread.max(hi.saturating_sub(lo));
+            led0_series.push(luma[0]);
+        }
+        let temp_lo = *led0_series.iter().min().unwrap_or(&0);
+        let temp_hi = *led0_series.iter().max().unwrap_or(&0);
+        let temporal_spread = temp_hi.saturating_sub(temp_lo);
+        assert!(
+            max_spatial_spread >= 70,
+            "Fire mode should show strong spatial flame contrast across LEDs: {max_spatial_spread}"
+        );
+        assert!(
+            temporal_spread >= 65,
+            "Fire mode should flicker strongly over time: {temporal_spread} ({led0_series:?})"
+        );
+
+        let mut static_sync = RyuoAuraSyncState::new();
+        let mut static_led0 = Vec::new();
+        for step in 0..10 {
+            let frame = static_sync.render_frame(
+                &fire_grid,
+                225,
+                false,
+                true,
+                MatrixMode::StaticColor,
+                AuraRyuoStyle::SpatialRing,
+                AuraSpeed::Normal,
+                100,
+                75,
+                false,
+                step as f32 * 0.04,
+                16,
+            );
+            static_led0.push(frame[0][0].max(frame[0][1]).max(frame[0][2]));
+        }
+        let st_spread = static_led0
+            .iter()
+            .max()
+            .unwrap()
+            .saturating_sub(*static_led0.iter().min().unwrap());
+        assert!(
+            st_spread <= 5,
+            "StaticColor in SpatialRing should remain steady: spread={st_spread} ({static_led0:?})"
         );
     }
 }

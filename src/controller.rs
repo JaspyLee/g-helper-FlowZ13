@@ -469,6 +469,7 @@ impl Controller {
                         hyper_sat,
                         ryuo_style,
                         matrix_active,
+                        matrix_mode,
                         matrix_rot,
                         matrix_flip,
                     ) = {
@@ -483,6 +484,7 @@ impl Controller {
                             c.aura_hyper_saturation,
                             c.aura_ryuo_style,
                             c.matrix.enabled && c.matrix.mode != MatrixMode::Off,
+                            c.matrix.mode,
                             c.matrix.rotation_deg,
                             c.matrix.flip_h,
                         )
@@ -522,6 +524,7 @@ impl Controller {
                             matrix_rot,
                             matrix_flip,
                             matrix_active,
+                            matrix_mode,
                             ryuo_style,
                             speed,
                             brightness,
@@ -1388,6 +1391,7 @@ impl Controller {
                 cfg.matrix.rotation_deg,
                 cfg.matrix.flip_h,
                 cfg.matrix.enabled && cfg.matrix.mode != MatrixMode::Off,
+                cfg.matrix.mode,
                 cfg.aura_ryuo_style,
                 cfg.aura_speed,
                 cfg.aura_brightness_pct,
