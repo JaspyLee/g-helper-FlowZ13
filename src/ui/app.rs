@@ -2383,8 +2383,21 @@ impl GHelperApp {
                             {
                                 self.ctrl.test_controller_rumble_slot_async(slot_num);
                             }
+                            let (btn_lbl, btn_tip) = match d.transport {
+                                ControllerTransport::Usb => (
+                                    "Reset USB",
+                                    "Cycle / re-enumerate this wired USB controller (unplug cable to fully disconnect)",
+                                ),
+                                ControllerTransport::Bluetooth => (
+                                    "Disconnect",
+                                    "Disconnect this Bluetooth controller without unpairing",
+                                ),
+                            };
                             if ui
-                                .add_enabled(!busy, |ui| ui.add(Button::new("Disconnect").small()))
+                                .add_enabled(!busy, |ui| {
+                                    ui.add(Button::new(btn_lbl).small())
+                                        .on_hover_text(ui, btn_tip)
+                                })
                                 .clicked()
                             {
                                 self.ctrl.disconnect_controller_slot_async(slot_num);

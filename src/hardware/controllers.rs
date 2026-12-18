@@ -376,8 +376,8 @@ fn classify_controller(vid: u16, pid: u16) -> Option<(ControllerKind, &'static s
         // Common Xbox Wireless / One / Series / Elite PIDs
         if matches!(
             pid,
-            0x028E | 0x02D1 | 0x02DD | 0x02E3 | 0x02EA | 0x02FD | 0x0B00 | 0x0B05 | 0x0B12
-                | 0x0B13 | 0x0B20 | 0x0B22
+            0x028E | 0x02D1 | 0x02DD | 0x02E3 | 0x02EA | 0x02FD | 0x02FE | 0x02FF | 0x0B00
+                | 0x0B05 | 0x0B12 | 0x0B13 | 0x0B20 | 0x0B22
         ) {
             return Some((ControllerKind::Xbox, "Xbox Wireless Controller"));
         }
@@ -1111,6 +1111,15 @@ fn enable_devnode_by_id(instance_id: &str) -> bool {
     }
 }
 
+const CM_DISABLE_POLITE: u32 = 0x0000_0000;
+const CM_DISABLE_ABSOLUTE: u32 = 0x0000_0001;
+const CM_DISABLE_UI_NOT_OK: u32 = 0x0000_0004;
+const CR_REMOVE_VETOED_CODE: u32 = 0x17;
+
+fn is_root_usb_pnp_id(upper: &str) -> bool {
+    upper.starts_with(r"USB\VID_") && !upper.contains("&MI_") && !upper.contains("&IG_")
+}
+
 fn disable_devnode_by_id(instance_id: &str) -> Result<(), u32> {
     let mut id_w = to_wide(instance_id);
     let mut dev_inst: u32 = 0;
@@ -1124,11 +1133,22 @@ fn disable_devnode_by_id(instance_id: &str) -> Result<(), u32> {
     if loc != CR_SUCCESS {
         return Err(loc.0);
     }
-    let dis = unsafe { CM_Disable_DevNode(dev_inst, 0) };
-    if dis != CR_SUCCESS {
-        return Err(dis.0);
+    let dis = unsafe { CM_Disable_DevNode(dev_inst, CM_DISABLE_POLITE | CM_DISABLE_UI_NOT_OK) };
+    if dis == CR_SUCCESS {
+        return Ok(());
     }
-    Ok(())
+    if dis.0 == CR_REMOVE_VETOED_CODE {
+        crate::log_info!(
+            "CM_Disable_DevNode polite disable vetoed on {instance_id} (CR=0x17); retrying with CM_DISABLE_ABSOLUTE"
+        );
+        let forced =
+            unsafe { CM_Disable_DevNode(dev_inst, CM_DISABLE_ABSOLUTE | CM_DISABLE_UI_NOT_OK) };
+        if forced == CR_SUCCESS {
+            return Ok(());
+        }
+        return Err(forced.0);
+    }
+    Err(dis.0)
 }
 
 /// Collects ALL disableable `BTHLEDEVICE\*` GATT service children under the controller's
@@ -1247,7 +1267,7 @@ pub fn resolve_disableable_pnp_id(hid_device_path: &str) -> Option<String> {
         if upper.starts_with(r"BTHLEDEVICE\") {
             return Some(id_str);
         }
-        if upper.starts_with(r"USB\VID_") && !upper.contains("&MI_") {
+        if is_root_usb_pnp_id(&upper) {
             return Some(id_str);
         }
         if upper.starts_with(r"BTHENUM\{") || upper.starts_with(r"USB\VID_") {
@@ -1284,6 +1304,12 @@ fn cycle_pnp_nodes(
             }
         }
         if disabled.is_empty() {
+            if last_err == CR_REMOVE_VETOED_CODE {
+                return Err(
+                    "USB/PnP reset vetoed by Windows (XboxService / GameInput holds device open) — unplug USB cable or close active game (CR=0x17)"
+                        .into(),
+                );
+            }
             return Err(format!("CM_Disable_DevNode failed (CR={last_err:#X})"));
         }
 
@@ -1599,6 +1625,27 @@ mod tests {
         let (slots4, _) = enforce_slot_limits(s4);
         assert_eq!(slots4[0].name, "Pad 1");
         assert_eq!(slots4[1].name, "Pad 9");
+    }
+
+    #[test]
+    fn classifies_wired_xbox_02ff_and_skips_ig_bridge_for_root_usb() {
+        assert_eq!(
+            classify_controller(0x045E, 0x02FF).map(|(k, _)| k),
+            Some(ControllerKind::Xbox)
+        );
+        assert_eq!(
+            classify_controller(0x045E, 0x02FE).map(|(k, _)| k),
+            Some(ControllerKind::Xbox)
+        );
+        assert!(!is_root_usb_pnp_id(
+            r"USB\VID_045E&PID_02FF&IG_00\00&00&00004EC7138AED7E"
+        ));
+        assert!(!is_root_usb_pnp_id(
+            r"USB\VID_054C&PID_0CE6&MI_03\8&1DC14B6F&0&0003"
+        ));
+        assert!(is_root_usb_pnp_id(
+            r"USB\VID_045E&PID_0B12\3039564C30323136373632333434"
+        ));
     }
 
     #[test]
