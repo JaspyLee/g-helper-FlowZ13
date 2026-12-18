@@ -2067,22 +2067,22 @@ impl FireSim {
                 let twinkle = 0.78 + 0.22 * (sp.age * 26.0 + sp.seed * 12.0).sin().abs();
 
                 let d_head = ((ux - sp.x).powi(2) + (uy - sp.y).powi(2)).sqrt();
-                let t1x = sp.x - sp.vx * 0.085;
-                let t1y = sp.y - sp.vy * 0.085;
+                let t1x = sp.x - sp.vx * 0.055;
+                let t1y = sp.y - sp.vy * 0.055;
                 let d_tail1 = ((ux - t1x).powi(2) + (uy - t1y).powi(2)).sqrt();
 
-                // Flat-top 0.125 core guarantees >= 2-4 physical LEDs hit 100% brightness
-                let head_glow = if d_head < 0.125 {
+                // Tight 0.062 core / 0.098 outer radius keeps sparks to 1-3 physical LEDs
+                let head_glow = if d_head < 0.062 {
                     1.0
                 } else {
-                    (1.0 - ((d_head - 0.125) / 0.14).powf(1.2)).max(0.0)
-                } * 1.45
+                    (1.0 - (d_head - 0.062) / 0.036).max(0.0).powf(1.35)
+                } * 1.18
                     * fade
                     * twinkle;
-                let tail1 = if d_tail1 < 0.095 {
-                    0.75
+                let tail1 = if d_tail1 < 0.056 {
+                    0.55
                 } else {
-                    (1.0 - ((d_tail1 - 0.095) / 0.11).powf(1.3)).max(0.0) * 0.75
+                    (1.0 - (d_tail1 - 0.056) / 0.028).max(0.0) * 0.55
                 } * fade;
 
                 let contrib = head_glow + tail1;
@@ -2226,23 +2226,29 @@ fn sample_starfield(ux: f32, uy: f32, t: f32, col: [f32; 3]) -> [f32; 3] {
 
 fn sample_fireflies(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]) -> [f32; 3] {
     let mut out = [0.0f32; 3];
-    for i in 0..8 {
+    for i in 0..10 {
         let f = i as f32;
         let s1 = ((i * 73 + 17) & 0xFF) as f32 / 255.0;
         let s2 = ((i * 131 + 53) & 0xFF) as f32 / 255.0;
-        let fx = (t * (0.35 + s1 * 0.35) + f * 1.7).sin() * 0.66
+        let fx = (t * (0.35 + s1 * 0.35) + f * 1.7).sin() * 0.70
             + (t * 0.72 + f * 3.1).cos() * 0.18;
-        let fy = (t * (0.30 + s2 * 0.40) + f * 2.4).cos() * 0.66
+        let fy = (t * (0.30 + s2 * 0.40) + f * 2.4).cos() * 0.70
             + (t * 0.61 + f * 1.9).sin() * 0.18;
         let pulse = ((t * (1.2 + s1 * 0.9) + s2 * 6.28).sin() * 0.5 + 0.5).powf(2.6);
         if pulse < 0.08 {
             continue;
         }
         let d = ((ux - fx).powi(2) + (uy - fy).powi(2)).sqrt();
-        let glow = if d < 0.12 {
+        // Alternate 1-px pinpoints (0.052/0.082) and 2-3-px clusters (0.068/0.098)
+        let (core, span) = if i % 2 == 0 {
+            (0.052, 0.030)
+        } else {
+            (0.068, 0.030)
+        };
+        let glow = if d < core {
             1.0
         } else {
-            (1.0 - ((d - 0.12) / 0.13)).max(0.0)
+            (1.0 - (d - core) / span).max(0.0).powf(1.3)
         } * pulse;
         let c = if i % 2 == 0 {
             [s_col[0] * 0.45 + 0.55, s_col[1] * 0.45 + 0.55, s_col[2] * 0.45 + 0.55]
@@ -2260,7 +2266,7 @@ fn sample_warp_comets(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]
     let mut out = [0.0f32; 3];
     for i in 0..4 {
         let f = i as f32;
-        let period = 1.65 + (i as f32) * 0.35;
+        let period = 1.65 + f * 0.35;
         let phase = (t * 0.95 + f * 0.61).rem_euclid(period) / period;
         let ang = (f * 1.15 + ((t * 0.95 + f * 0.61) / period).floor() * 0.93).sin() * 0.85
             + std::f32::consts::FRAC_PI_4;
@@ -2270,21 +2276,29 @@ fn sample_warp_comets(ux: f32, uy: f32, t: f32, p_col: [f32; 3], s_col: [f32; 3]
         let travel = phase * 2.8 - 1.4;
         let hx = dx * travel + px * offset;
         let hy = dy * travel + py * offset;
-        let d_head = ((ux - hx).powi(2) + (uy - hy).powi(2)).sqrt();
-        let head = if d_head < 0.125 {
+        let rx = ux - hx;
+        let ry = uy - hy;
+        let d_head = (rx * rx + ry * ry).sqrt();
+        // Crisp 1-3 LED head
+        let head = if d_head < 0.064 {
             1.0
         } else {
-            (1.0 - (d_head - 0.125) / 0.11).max(0.0)
+            (1.0 - (d_head - 0.064) / 0.034).max(0.0).powf(1.3)
         };
-        let mut tail = 0.0f32;
-        for seg in 1..=3 {
-            let s = seg as f32;
-            let tx = hx - dx * (s * 0.14);
-            let ty = hy - dy * (s * 0.14);
-            let dt = ((ux - tx).powi(2) + (uy - ty).powi(2)).sqrt();
-            let k = if dt < 0.10 { 1.0 } else { (1.0 - (dt - 0.10) / 0.10).max(0.0) };
-            tail = tail.max(k * (1.0 - s * 0.24));
-        }
+        // Narrow 1-LED-wide trailing streak directly behind the head
+        let along = -(rx * dx + ry * dy);
+        let perp = (rx * px + ry * py).abs();
+        let tail = if (0.0..=0.48).contains(&along) && perp < 0.068 {
+            let perp_w = if perp < 0.038 {
+                1.0
+            } else {
+                (1.0 - (perp - 0.038) / 0.030).max(0.0)
+            };
+            let len_w = (1.0 - along / 0.48).max(0.0).powf(1.2);
+            perp_w * len_w * 0.88
+        } else {
+            0.0
+        };
         let c = if i % 2 == 0 { s_col } else { p_col };
         out[0] = (out[0] + head + c[0] * tail).clamp(0.0, 1.0);
         out[1] = (out[1] + head + c[1] * tail).clamp(0.0, 1.0);
@@ -2307,13 +2321,15 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
 }
 
 fn sample_lightning(ux: f32, uy: f32, t: f32, s_col: [f32; 3]) -> [f32; 3] {
-    let slot = (t * 2.1).floor() as i32;
-    let local = (t * 2.1).fract();
-    // Double-flicker electric bolt in first 45% of each strike window, pure black between
-    let flash = if local < 0.14 {
+    let slot = (t * 1.85).floor() as i32;
+    let local = (t * 1.85).fract();
+    // Double-flicker electric bolt in first 46% of each strike window, pure black between
+    let flash = if local < 0.13 {
         1.0
-    } else if (0.20..0.36).contains(&local) {
-        0.75 * (1.0 - (local - 0.20) / 0.16)
+    } else if (0.19..0.34).contains(&local) {
+        0.80 * (1.0 - (local - 0.19) / 0.15)
+    } else if (0.37..0.46).contains(&local) {
+        0.42 * (1.0 - (local - 0.37) / 0.09)
     } else {
         0.0
     };
@@ -2325,35 +2341,117 @@ fn sample_lightning(ux: f32, uy: f32, t: f32, s_col: [f32; 3]) -> [f32; 3] {
             & 0xFFFF) as f32;
         (v / 65535.0) * 2.0 - 1.0
     };
-    let pts = [
-        (h(1) * 0.45, -0.95),
-        (h(2) * 0.55, -0.32),
-        (h(3) * 0.55, 0.28),
-        (h(4) * 0.48, 0.95),
-    ];
-    let mut min_d = 9.9f32;
-    for w in pts.windows(2) {
-        min_d = min_d.min(dist_to_segment(ux, uy, w[0].0, w[0].1, w[1].0, w[1].1));
-    }
-    // Side branch from mid-bolt
-    min_d = min_d.min(dist_to_segment(
-        ux,
-        uy,
-        pts[1].0,
-        pts[1].1,
-        (pts[1].0 + h(5) * 0.6).clamp(-0.9, 0.9),
-        pts[1].1 + 0.55,
-    ));
+    let kind = ((slot as u32).wrapping_mul(747796405) ^ 0x9E3779B9) % 10;
 
-    let bolt = if min_d < 0.12 {
-        1.0
+    let mut bolt = 0.0f32;
+    let screen_flash;
+
+    if kind == 9 {
+        // Distant cloud-to-cloud sheet rumble in the upper sky
+        let cloud_y = ((-uy - 0.05) / 0.90).clamp(0.0, 1.0);
+        let cloud_x = (1.0 - (ux - h(1) * 0.45).abs() / 0.85).clamp(0.0, 1.0);
+        screen_flash = flash * 0.34 * cloud_y * (0.4 + 0.6 * cloud_x);
+    } else if kind <= 2 {
+        // Distant thin bolt
+        let cx = h(1) * 0.58;
+        let pts = [
+            (cx, -0.96),
+            ((cx + h(2) * 0.18).clamp(-0.85, 0.85), -0.35),
+            ((cx + h(3) * 0.22).clamp(-0.85, 0.85), 0.22),
+            ((cx + h(4) * 0.18).clamp(-0.85, 0.85), 0.72),
+        ];
+        let mut min_d = 9.9f32;
+        for w in pts.windows(2) {
+            min_d = min_d.min(dist_to_segment(ux, uy, w[0].0, w[0].1, w[1].0, w[1].1));
+        }
+        min_d = min_d.min(dist_to_segment(
+            ux,
+            uy,
+            pts[1].0,
+            pts[1].1,
+            (pts[1].0 + h(5) * 0.32).clamp(-0.9, 0.9),
+            pts[1].1 + 0.36,
+        ));
+        bolt = if min_d < 0.058 {
+            1.0
+        } else {
+            (1.0 - (min_d - 0.058) / 0.048).max(0.0)
+        } * flash
+            * 0.72;
+        screen_flash = flash * 0.04;
+    } else if kind <= 5 {
+        // Big close multi-branched bolt
+        let cx = h(1) * 0.38;
+        let pts = [
+            (cx, -0.96),
+            ((cx + h(2) * 0.34).clamp(-0.85, 0.85), -0.46),
+            ((cx + h(3) * 0.40).clamp(-0.85, 0.85), 0.02),
+            ((cx + h(4) * 0.36).clamp(-0.85, 0.85), 0.50),
+            ((cx + h(5) * 0.32).clamp(-0.85, 0.85), 0.94),
+        ];
+        let mut min_d = 9.9f32;
+        for w in pts.windows(2) {
+            min_d = min_d.min(dist_to_segment(ux, uy, w[0].0, w[0].1, w[1].0, w[1].1));
+        }
+        // Two long side branches
+        min_d = min_d.min(dist_to_segment(
+            ux,
+            uy,
+            pts[1].0,
+            pts[1].1,
+            (pts[1].0 + h(6) * 0.55).clamp(-0.9, 0.9),
+            pts[1].1 + 0.52,
+        ));
+        min_d = min_d.min(dist_to_segment(
+            ux,
+            uy,
+            pts[2].0,
+            pts[2].1,
+            (pts[2].0 - h(6) * 0.48).clamp(-0.9, 0.9),
+            pts[2].1 + 0.48,
+        ));
+        bolt = if min_d < 0.115 {
+            1.0
+        } else {
+            (1.0 - (min_d - 0.115) / 0.10).max(0.0)
+        } * flash;
+        screen_flash = flash * 0.18;
     } else {
-        (1.0 - (min_d - 0.12) / 0.12).max(0.0)
-    } * flash;
+        // Multi-ground strike (2-3 prongs hitting the ground) + full-screen flash
+        let top = (h(1) * 0.25, -0.96);
+        let fork = (h(2) * 0.32, -0.18);
+        let mut min_d = dist_to_segment(ux, uy, top.0, top.1, fork.0, fork.1);
+        let prongs = if kind == 8 { 3 } else { 2 };
+        let mut impact_glow = 0.0f32;
+        for p in 0..prongs {
+            let spread = match (prongs, p) {
+                (2, 0) => -0.45 + h(3 + p) * 0.15,
+                (2, _) => 0.45 + h(3 + p) * 0.15,
+                (3, 0) => -0.58 + h(3 + p) * 0.12,
+                (3, 1) => h(3 + p) * 0.18,
+                _ => 0.58 + h(3 + p) * 0.12,
+            }
+            .clamp(-0.85, 0.85);
+            let mid = ((fork.0 + spread) * 0.5 + h(7 + p) * 0.18, 0.38);
+            let tip = (spread, 0.93);
+            min_d = min_d.min(dist_to_segment(ux, uy, fork.0, fork.1, mid.0, mid.1));
+            min_d = min_d.min(dist_to_segment(ux, uy, mid.0, mid.1, tip.0, tip.1));
+            let d_tip = ((ux - tip.0).powi(2) + (uy - tip.1).powi(2)).sqrt();
+            impact_glow = impact_glow.max((1.0 - d_tip / 0.35).max(0.0));
+        }
+        bolt = if min_d < 0.105 {
+            1.0
+        } else {
+            (1.0 - (min_d - 0.105) / 0.095).max(0.0)
+        } * flash;
+        screen_flash = flash * (0.52 + 0.35 * impact_glow);
+    }
+
+    let level = (bolt + screen_flash).clamp(0.0, 1.0);
     [
-        (bolt * (0.75 + s_col[0] * 0.25)).clamp(0.0, 1.0),
-        (bolt * (0.88 + s_col[1] * 0.12)).clamp(0.0, 1.0),
-        bolt.clamp(0.0, 1.0),
+        (level * (0.76 + s_col[0] * 0.24)).clamp(0.0, 1.0),
+        (level * (0.88 + s_col[1] * 0.12)).clamp(0.0, 1.0),
+        level,
     ]
 }
 
@@ -3273,6 +3371,52 @@ mod tests {
         assert!(
             red_150[1] > 0 && red_150[1] < 70,
             "150% should add gentle multi-die luminance lift on saturated red: {red_150:?}"
+        );
+    }
+
+    #[test]
+    fn pinpoint_clusters_stay_tight_and_lightning_has_ground_flash_variations() {
+        // Fireflies and comets should stay crisp (high off-center contrast, not flooded)
+        let mut ff_bright = 0usize;
+        let mut comet_bright = 0usize;
+        for y in 0..26 {
+            for x in 0..26 {
+                let ux = (x as f32 / 12.5) * 2.0 - 1.0;
+                let uy = (y as f32 / 12.5) * 2.0 - 1.0;
+                let ff = sample_fireflies(ux, uy, 1.25, [0.2, 1.0, 0.4], [1.0, 0.9, 0.3]);
+                if ff[0].max(ff[1]).max(ff[2]) > 0.35 {
+                    ff_bright += 1;
+                }
+                let cm = sample_warp_comets(ux, uy, 0.85, [0.3, 0.6, 1.0], [1.0, 0.4, 0.9]);
+                if cm[0].max(cm[1]).max(cm[2]) > 0.35 {
+                    comet_bright += 1;
+                }
+            }
+        }
+        assert!(
+            (2..=45).contains(&ff_bright),
+            "fireflies should render crisp 1-3 px clusters, got {ff_bright} lit cells"
+        );
+        assert!(
+            (3..=70).contains(&comet_bright),
+            "nebula comets should render tight heads + thin tails, got {comet_bright} lit cells"
+        );
+
+        // Find a multi-ground strike slot (kind 6..=8) and verify full-screen flash
+        let mut ground_slot = None;
+        for s in 0..30i32 {
+            let kind = ((s as u32).wrapping_mul(747796405) ^ 0x9E3779B9) % 10;
+            if (6..=8).contains(&kind) {
+                ground_slot = Some(s);
+                break;
+            }
+        }
+        let slot = ground_slot.expect("expected a multi-ground strike slot");
+        let t_flash = (slot as f32 + 0.05) / 1.85;
+        let corner = sample_lightning(-0.95, 0.95, t_flash, [0.4, 0.8, 1.0]);
+        assert!(
+            corner[2] >= 0.45,
+            "multi-ground strike should flash the whole screen: {corner:?}"
         );
     }
 }
