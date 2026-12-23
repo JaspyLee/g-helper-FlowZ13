@@ -5,6 +5,7 @@ mod controller;
 pub use g_helper_x3d::gta_hud;
 mod hardware;
 mod logger;
+mod modules;
 mod ui;
 
 use config::{AppConfig, MatrixMode, PerformanceMode};
@@ -102,6 +103,37 @@ fn main() {
                 run_aura_test();
                 return;
             }
+            "--ds-mic-probe" | "ds-mic-probe" => {
+                attach_parent_console();
+                let cfg = AppConfig::load();
+                println!("{}", modules::ds_bt_mic::probe_bt_mic(&cfg.ds_bt_mic));
+                return;
+            }
+            "--ds-mic-devices" | "ds-mic-devices" => {
+                attach_parent_console();
+                let cfg = AppConfig::load();
+                match modules::ds_bt_mic::opus::OpusDecoderLib::load(&cfg.ds_bt_mic.opus_dll_path) {
+                    Ok(lib) => println!("Opus DLL: {}", lib.loaded_path),
+                    Err(e) => println!("Opus DLL: MISSING ({e})"),
+                }
+                for d in modules::ds_bt_mic::wasapi::list_render_devices() {
+                    println!(
+                        "  {} [{}] {}",
+                        if d.is_virtual_cable { "[VIRTUAL]" } else { "         " },
+                        d.name,
+                        d.id
+                    );
+                }
+                return;
+            }
+            "--ds-mic-hidhide" | "ds-mic-hidhide" => {
+                attach_parent_console();
+                match modules::ds_bt_mic::hid::register_hidhide_exe() {
+                    Ok(msg) => println!("{msg}"),
+                    Err(e) => eprintln!("{e}"),
+                }
+                return;
+            }
             "--help" | "-h" => {
                 attach_parent_console();
                 println!(
@@ -113,6 +145,9 @@ fn main() {
                      g-helper-x3d --wake-tv           Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
                      g-helper-x3d --matrix-test [deg] Send RYUO III 22x16 Align test frame & exit\n  \
                      g-helper-x3d --aura-test         Probe & apply 0B05:19AF Aura RGB channels & exit\n  \
+                     g-helper-x3d --ds-mic-probe      Probe DualSense BT 0x31 mic packets (3s)\n  \
+                     g-helper-x3d --ds-mic-devices    List WASAPI render endpoints & Opus DLL\n  \
+                     g-helper-x3d --ds-mic-hidhide    Register exe with HidHideCLI --app-reg\n  \
                      g-helper-x3d --info              Print live 9800X3D desktop diagnostics",
                     env!("CARGO_PKG_VERSION")
                 );

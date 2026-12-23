@@ -606,6 +606,56 @@ impl OsBackdropMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum DsMicInputSource {
+    Auto = 0,
+    InternalMic = 1,
+    HeadsetMic = 2,
+}
+
+impl DsMicInputSource {
+    pub const ALL: [DsMicInputSource; 3] = [
+        DsMicInputSource::Auto,
+        DsMicInputSource::InternalMic,
+        DsMicInputSource::HeadsetMic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DsMicInputSource::Auto => "Auto (Headset > Internal)",
+            DsMicInputSource::InternalMic => "Controller Mic",
+            DsMicInputSource::HeadsetMic => "3.5mm Headset Mic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DsBtMicConfig {
+    pub enabled: bool,
+    pub mic_volume_pct: u8, // 0..=100 (maps 1:1 to 0x00..=0x64)
+    pub mic_select: DsMicInputSource,
+    pub noise_cancellation: bool,
+    pub keepalive_ms: u64,
+    pub output_device_id: String,
+    pub opus_dll_path: String,
+}
+
+impl Default for DsBtMicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mic_volume_pct: 85, // 0x55
+            mic_select: DsMicInputSource::Auto,
+            noise_cancellation: true,
+            keepalive_ms: 2000,
+            output_device_id: String::new(),
+            opus_dll_path: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -647,6 +697,9 @@ pub struct AppConfig {
 
     // LG C1 TV Wake
     pub tv_wake: TvWakeConfig,
+
+    // Modular Components (Modules tab)
+    pub ds_bt_mic: DsBtMicConfig,
 
     // Expandable controller roster visible slots (2..=8)
     pub visible_controller_slots: usize,
@@ -690,6 +743,7 @@ impl Default for AppConfig {
             glass_reduce_transparency: false,
             glass_reduce_motion: false,
             tv_wake: TvWakeConfig::default(),
+            ds_bt_mic: DsBtMicConfig::default(),
             visible_controller_slots: 2,
         }
     }
@@ -742,6 +796,7 @@ impl AppConfig {
                 .or_insert_with(|| ModeProfile::default_for(mode));
         }
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
+        self.ds_bt_mic.mic_volume_pct = self.ds_bt_mic.mic_volume_pct.min(100);
         if self.aura_saturation_pct > 100 {
             self.aura_saturation_pct = (self.aura_saturation_pct / 2).min(100);
         }

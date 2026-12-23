@@ -19,6 +19,7 @@ use crate::hardware::smu::{PawnStatus, PowerLimitsReading};
 use crate::hardware::tv_wake::{self, TvWakeTrigger};
 use crate::hardware::updates::{self, UpdatesSnapshot};
 use crate::hardware::webos;
+use crate::modules::ds_bt_mic::DsBtMicManager;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -88,6 +89,7 @@ pub struct Controller {
     pub controller_roster: Arc<Mutex<ControllerRoster>>,
     pub controller_feedback: Arc<Mutex<String>>,
     pub controller_busy: Arc<AtomicBool>,
+    pub ds_bt_mic: Arc<DsBtMicManager>,
     pub updates_snapshot: Arc<Mutex<UpdatesSnapshot>>,
     pub updates_loading: Arc<AtomicBool>,
     last_updates_check: Mutex<Option<Instant>>,
@@ -135,6 +137,7 @@ impl Controller {
         let aura = Arc::new(AuraControl::detect());
         let matrix = Arc::new(MatrixControl::detect());
         let config = Arc::new(Mutex::new(AppConfig::load()));
+        let ds_bt_mic = Arc::new(DsBtMicManager::new(config.lock().ds_bt_mic.clone()));
         let sensors_snap = Arc::new(Mutex::new(sensors_snap));
         let display_info = Arc::new(Mutex::new(display::find_primary_display()));
         let services_cache = Arc::new(Mutex::new(services::query_asus_services(true)));
@@ -164,6 +167,7 @@ impl Controller {
             controller_roster: Arc::new(Mutex::new(ControllerRoster::default())),
             controller_feedback: Arc::new(Mutex::new(String::new())),
             controller_busy: Arc::new(AtomicBool::new(false)),
+            ds_bt_mic,
             updates_snapshot: Arc::new(Mutex::new(UpdatesSnapshot::default())),
             updates_loading: Arc::new(AtomicBool::new(false)),
             last_updates_check: Mutex::new(None),
@@ -211,6 +215,9 @@ impl Controller {
         }
         if prof.apply_fans {
             self.apply_fan_curves_for(cfg.active_mode);
+        }
+        if cfg.ds_bt_mic.enabled {
+            self.ds_bt_mic.start();
         }
 
         let startup_flag = Arc::clone(&self.run_at_startup);
@@ -871,6 +878,7 @@ impl Controller {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.ds_bt_mic.stop();
         self.aura.close_session();
         let _ = self.config.lock().save();
     }

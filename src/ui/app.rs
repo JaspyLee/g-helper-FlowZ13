@@ -1,8 +1,9 @@
 use crate::config::{
-    AuraMode, AuraRyuoStyle, AuraSpeed, CalibrationPattern, FirePalette, MatrixMode,
-    MatrixTelemetrySource, OsBackdropMode, PerformanceMode, TvWakeMethod,
+    AuraMode, AuraRyuoStyle, AuraSpeed, CalibrationPattern, DsMicInputSource, FirePalette,
+    MatrixMode, MatrixTelemetrySource, OsBackdropMode, PerformanceMode, TvWakeMethod,
 };
 use crate::controller::{Controller, UiSignal};
+use crate::modules::{ds_bt_mic, REGISTERED_MODULES};
 use crate::hardware::controllers::{
     ControllerTransport, MAX_BT_CONTROLLERS, MAX_TOTAL_CONTROLLERS,
 };
@@ -45,17 +46,19 @@ enum Tab {
     FansPower,
     Matrix,
     Controllers,
+    Modules,
     Updates,
     System,
     Logs,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [
+    const ALL: [Tab; 8] = [
         Tab::Control,
         Tab::FansPower,
         Tab::Matrix,
         Tab::Controllers,
+        Tab::Modules,
         Tab::Updates,
         Tab::System,
         Tab::Logs,
@@ -74,6 +77,7 @@ pub struct GHelperApp {
     ryzen_feedback: String,
     aura_feedback: String,
     service_feedback: String,
+    ds_mic_feedback: String,
     updates_only_new: bool,
     update_section_open: HashMap<String, bool>,
     matrix_media_presets: Vec<PathBuf>,
@@ -107,6 +111,7 @@ impl GHelperApp {
             ryzen_feedback: String::new(),
             aura_feedback: String::new(),
             service_feedback: String::new(),
+            ds_mic_feedback: String::new(),
             updates_only_new: false,
             update_section_open: HashMap::new(),
             matrix_media_presets: discover_armoury_crate_gifs(),
@@ -627,11 +632,12 @@ impl GHelperApp {
                 ui.separator();
                 ui.space(2.0);
 
-                let items: [(Icon, &str); 7] = [
+                let items: [(Icon, &str); 8] = [
                     (Icon::Home, "Control"),
                     (Icon::Sliders, "Fans & Power"),
                     (Icon::Grid, "Pixel Matrix"),
                     (Icon::Bluetooth, "Controllers"),
+                    (Icon::Layers, "Modules"),
                     (Icon::Download, updates_label.as_str()),
                     (Icon::Gear, "System"),
                     (Icon::Info, "Logs"),
@@ -2084,7 +2090,7 @@ impl GHelperApp {
                         if info.access_denied && ui.add(Button::new("Open Services").small()).clicked()
                         {
                             self.ctrl.refresh_services();
-                            self.tab_idx = 5;
+                            self.tab_idx = 6;
                             self.on_tab_changed();
                         }
                     }
@@ -2496,6 +2502,208 @@ impl GHelperApp {
                 self.config_dirty_since = None;
             }
         }
+    }
+
+    fn draw_modules_tab(&mut self, ui: &mut Ui) {
+        let mut cfg = self.ctrl.config.lock().clone();
+        let st = self.ctrl.ds_bt_mic.status();
+        let devices = self.ctrl.ds_bt_mic.devices();
+
+        section(ui, "Modular Components", |ui| {
+            ui.caption("Self-contained hardware & audio subroutines built directly into G-Helper X3D.");
+            if let Some(m) = REGISTERED_MODULES.first() {
+                ui.horizontal(|ui| {
+                    status_pill(ui, m.category, ROG_CYAN);
+                    ui.strong(m.name);
+                    ui.caption(&format!("v{}", m.version));
+                });
+                ui.caption(m.description);
+            }
+        });
+
+        section(ui, "DualSense BT Mic Bridge (0x31 / 0x32 Opus -> WASAPI)", |ui| {
+            let mut dirty = false;
+
+            ui.horizontal(|ui| {
+                let (state_lbl, state_col) = if !st.running {
+                    ("Stopped", Color::rgba(0.60, 0.65, 0.72, 1.0))
+                } else if st.dsx_preempted {
+                    ("DSX Preempted (bit0=0)", ROG_AMBER)
+                } else if st.connected && st.packets_per_sec > 0 {
+                    ("Live 100 Hz", ROG_GREEN)
+                } else if st.connected {
+                    ("Connected", ROG_CYAN)
+                } else {
+                    ("Waiting for BT", ROG_AMBER)
+                };
+                status_pill(ui, state_lbl, state_col);
+
+                status_pill(
+                    ui,
+                    if st.opus_loaded { "Opus Ready" } else { "Opus Missing" },
+                    if st.opus_loaded { ROG_GREEN } else { ROG_RED },
+                );
+                if st.connected {
+                    if st.mic_muted {
+                        status_pill(ui, "Muted (Pad)", ROG_RED);
+                    }
+                    if st.headset_mic {
+                        status_pill(ui, "3.5mm Mic", ROG_CYAN);
+                    } else if st.headphones {
+                        status_pill(ui, "Headphones", ROG_CYAN);
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(Checkbox::new(
+                        &mut cfg.ds_bt_mic.enabled,
+                        "Enable DualSense BT Mic Bridge",
+                    ))
+                    .changed()
+                {
+                    dirty = true;
+                }
+                if ui
+                    .add(Checkbox::new(
+                        &mut cfg.ds_bt_mic.noise_cancellation,
+                        "Noise Cancel (bit 3)",
+                    ))
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+
+            if labeled_slider_u8(
+                ui,
+                "Mic Gain",
+                &mut cfg.ds_bt_mic.mic_volume_pct,
+                0..=100,
+                "%",
+            )
+            .changed()
+            {
+                dirty = true;
+            }
+
+            ui.grid(2, 10.0, |ui, c_idx| {
+                if c_idx == 0 {
+                    ui.horizontal(|ui| {
+                        ui.caption("Source:");
+                        let mut s_idx = DsMicInputSource::ALL
+                            .iter()
+                            .position(|&s| s == cfg.ds_bt_mic.mic_select)
+                            .unwrap_or(0);
+                        let s_labels: Vec<&str> =
+                            DsMicInputSource::ALL.iter().map(|s| s.label()).collect();
+                        if ComboBox::new(&mut s_idx, &s_labels).width(185.0).show(ui) {
+                            cfg.ds_bt_mic.mic_select = DsMicInputSource::ALL[s_idx];
+                            dirty = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.caption("Keepalive:");
+                        let ka_vals = [0u64, 1000, 2000, 5000];
+                        let ka_labels = ["Off", "1.0s", "2.0s", "5.0s"];
+                        let mut k_idx = ka_vals
+                            .iter()
+                            .position(|&v| v == cfg.ds_bt_mic.keepalive_ms)
+                            .unwrap_or(2);
+                        if ComboBox::new(&mut k_idx, &ka_labels).width(92.0).show(ui) {
+                            cfg.ds_bt_mic.keepalive_ms = ka_vals[k_idx];
+                            dirty = true;
+                        }
+                    });
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.caption("WASAPI Render Target:");
+                let mut dev_ids: Vec<String> = vec![String::new()];
+                let mut dev_labels: Vec<String> = vec!["Auto (CABLE Input / Virtual)".into()];
+                for d in &devices {
+                    dev_ids.push(d.id.clone());
+                    dev_labels.push(if d.is_virtual_cable {
+                        format!("[Virtual] {}", d.name)
+                    } else {
+                        d.name.clone()
+                    });
+                }
+                let mut d_idx = dev_ids
+                    .iter()
+                    .position(|id| id == &cfg.ds_bt_mic.output_device_id)
+                    .unwrap_or(0);
+                let label_refs: Vec<&str> = dev_labels.iter().map(|s| s.as_str()).collect();
+                if ComboBox::new(&mut d_idx, &label_refs).width(240.0).show(ui) {
+                    cfg.ds_bt_mic.output_device_id = dev_ids[d_idx].clone();
+                    dirty = true;
+                }
+                if ui.add(Button::new("Refresh").small()).clicked() {
+                    self.ctrl.ds_bt_mic.refresh_devices();
+                }
+            });
+
+            // Live audio & drift telemetry bar
+            let meter = (st.rms_level * 4.2).clamp(0.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.caption("Level:");
+                ui.progress(meter);
+                ui.caption(&format!(
+                    "{} pkt/s | Ring {:.1} ms | Drift {:.4}x | PLC {}",
+                    st.packets_per_sec, st.ring_ms, st.resample_ratio, st.plc_frames
+                ));
+            });
+
+            if !st.output_device.is_empty() || st.opus_path.is_some() {
+                ui.caption(&format!(
+                    "Out: {} | Opus: {}",
+                    if st.output_device.is_empty() {
+                        "-"
+                    } else {
+                        &st.output_device
+                    },
+                    st.opus_path.as_deref().unwrap_or("not loaded")
+                ));
+            }
+
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Register HidHide").small()).clicked() {
+                    match self.ctrl.ds_bt_mic.register_hidhide() {
+                        Ok(msg) => {
+                            self.ds_mic_feedback = msg;
+                            ui.ctx.toast(Some(Icon::Check), "HidHide allowlist updated");
+                        }
+                        Err(e) => self.ds_mic_feedback = e,
+                    }
+                }
+                if ui.add(Button::new("Probe 3s").small()).clicked() {
+                    self.ds_mic_feedback = ds_bt_mic::probe_bt_mic(&cfg.ds_bt_mic);
+                }
+            });
+
+            if let Some(ref err) = st.last_error {
+                ui.styled_text(err, TextStyle::new(ui.ctx.theme.caption_size), ROG_AMBER);
+            }
+            if !self.ds_mic_feedback.is_empty() {
+                ui.styled_text(
+                    &self.ds_mic_feedback,
+                    TextStyle::new(ui.ctx.theme.caption_size),
+                    ROG_CYAN,
+                );
+            }
+
+            if dirty {
+                {
+                    let mut lock = self.ctrl.config.lock();
+                    lock.ds_bt_mic = cfg.ds_bt_mic.clone();
+                    let _ = lock.save();
+                }
+                self.ctrl.ds_bt_mic.update_config(cfg.ds_bt_mic);
+            }
+        });
     }
 
     fn draw_update_row(ui: &mut Ui, item: &HardwareUpdateItem) {
@@ -3666,6 +3874,7 @@ impl App for GHelperApp {
                         Tab::FansPower => self.draw_fans_power_tab(ui),
                         Tab::Matrix => self.draw_matrix_tab(ui),
                         Tab::Controllers => self.draw_controllers_tab(ui),
+                        Tab::Modules => self.draw_modules_tab(ui),
                         Tab::Updates => self.draw_updates_tab(ui),
                         Tab::System => self.draw_extra_tab(ui),
                         Tab::Logs => self.draw_logs_tab(ui),
@@ -3678,7 +3887,11 @@ impl App for GHelperApp {
         self.draw_sidebar(ctx, side_rect);
         self.draw_resize_handles(ctx);
 
-        let refresh_ms = if self.tab() == Tab::Matrix { 50 } else { 500 };
+        let refresh_ms = if matches!(self.tab(), Tab::Matrix | Tab::Modules) {
+            50
+        } else {
+            500
+        };
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 }
@@ -4122,7 +4335,7 @@ mod tests {
             (0usize, "control-dashboard.png"),
             (1usize, "fans-power.png"),
             (2usize, "pixel-matrix.png"),
-            (5usize, "liquid-glass-system.png"),
+            (6usize, "liquid-glass-system.png"),
         ];
 
         for (tab, filename) in shots {
