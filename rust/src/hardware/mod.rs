@@ -1,4 +1,5 @@
 pub mod acpi;
+pub mod appliance;
 pub mod controllers;
 pub mod display;
 pub mod haptics;

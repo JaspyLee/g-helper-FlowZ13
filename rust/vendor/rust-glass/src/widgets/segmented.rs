@@ -79,6 +79,9 @@ impl Widget for Segmented<'_> {
             widths.push(w);
         }
         let mut r = ui.allocate_response(vec2(w, h), Sense::Drag);
+        if r.pressed {
+            ui.ctx.allow_touch_scroll_steal();
+        }
         ui.ctx.focusable(r.id);
         let rect = r.rect;
         let mut x = rect.min.x;

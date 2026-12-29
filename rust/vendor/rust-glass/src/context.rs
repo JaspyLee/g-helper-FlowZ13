@@ -320,6 +320,8 @@ pub struct Context {
     pub(crate) hovered: Option<Id>,
     scroll_target: [Option<Id>; 2],
     pub(crate) active: Option<Id>,
+    active_sense: Option<Sense>,
+    touch_scroll_stealable: bool,
     pub(crate) focus: Option<Id>,
     focus_by_key: bool,
     focus_list: Vec<Id>,
@@ -408,6 +410,8 @@ impl Context {
             hovered: None,
             scroll_target: [None; 2],
             active: None,
+            active_sense: None,
+            touch_scroll_stealable: false,
             focus: None,
             focus_by_key: false,
             focus_list: Vec::new(),
@@ -503,14 +507,18 @@ impl Context {
             if let Some((_, h)) = best {
                 self.hovered = Some(h.id);
                 if self.input.pressed {
+                    self.touch_scroll_stealable = false;
                     if h.sense != Sense::Hover {
                         self.active = Some(h.id);
+                        self.active_sense = Some(h.sense);
                     }
                     // Raise the clicked window.
                     self.z_top += 1;
                     let z = self.z_top;
                     self.layers[h.layer].z = z;
                 }
+            } else if self.input.pressed {
+                self.touch_scroll_stealable = false;
             }
         }
         if self.input.pressed {
@@ -553,6 +561,8 @@ impl Context {
         crate::widgets::toast::show_toasts(self);
         if self.input.released || !self.input.down {
             self.active = None;
+            self.active_sense = None;
+            self.touch_scroll_stealable = false;
             if self.drag.take().is_some() {
                 self.repaint = true;
             }
@@ -990,6 +1000,29 @@ impl Context {
     /// Makes `id` the target of the current press or drag.
     pub fn grab(&mut self, id: Id) {
         self.active = Some(id);
+    }
+    /// Returns the `Sense` of the currently active widget, if any.
+    pub(crate) fn active_sense(&self) -> Option<Sense> {
+        self.active_sense
+    }
+    /// Returns `true` if `id` is the topmost scroll target on `axis` (0 = X, 1 = Y).
+    pub(crate) fn is_scroll_target(&self, id: Id, axis: usize) -> bool {
+        self.scroll_target[axis] == Some(id)
+    }
+    /// Marks the currently pressed drag widget (e.g. horizontal Toggle/Segmented) as
+    /// yielding to a perpendicular touch scroll gesture.
+    pub(crate) fn allow_touch_scroll_steal(&mut self) {
+        self.touch_scroll_stealable = true;
+    }
+    pub(crate) fn touch_scroll_stealable(&self) -> bool {
+        self.touch_scroll_stealable
+    }
+    /// Transfers the active touch gesture to a scroll area so underlying widgets
+    /// do not fire a click or toggle when the finger lifts.
+    pub(crate) fn grab_scroll(&mut self, id: Id) {
+        self.active = Some(id);
+        self.active_sense = Some(Sense::Drag);
+        self.touch_scroll_stealable = false;
     }
     /// Returns `true` while any widget is being pressed or dragged.
     pub fn any_active(&self) -> bool {

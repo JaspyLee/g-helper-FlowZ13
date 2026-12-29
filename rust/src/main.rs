@@ -91,6 +91,24 @@ fn main() {
                 }
                 return;
             }
+            "--appliance" | "appliance" => {
+                attach_parent_console();
+                let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+                let res = match sub.to_ascii_lowercase().as_str() {
+                    "on" => hardware::appliance::enable_appliance_mode(false),
+                    "headless" => hardware::appliance::enable_appliance_mode(true),
+                    "off" => hardware::appliance::disable_appliance_mode(),
+                    _ => Ok(hardware::appliance::query_status_fast()),
+                };
+                match res {
+                    Ok(st) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
+                    ),
+                    Err(e) => eprintln!("{e}"),
+                }
+                return;
+            }
             "--wake-tv" | "wake-tv" => {
                 attach_parent_console();
                 let cfg = AppConfig::load();
@@ -113,6 +131,7 @@ fn main() {
                      g-helper-z13 --charge          Apply saved battery charge limit & exit\n  \
                      g-helper-z13 --mode <m>        Set silent|balanced|turbo & exit\n  \
                      g-helper-z13 --toggle-display  Shut off or re-enable built-in display & exit\n  \
+                     g-helper-z13 --appliance <m>   AI Appliance Mode: on|headless|off|status (JSON)\n  \
                      g-helper-z13 --wake-tv         Send LG C1 wake (WoL / HDMI-CEC) & exit\n  \
                      g-helper-z13 --check-updates   Query ASUS BIOS/Driver updates & exit\n  \
                      g-helper-z13 --info            Print live Flow Z13 hardware diagnostics",
@@ -258,12 +277,13 @@ fn run_diagnostics() {
         snap.battery_percent, snap.battery_rate_w, snap.power_source
     );
     println!(
-        "Display Topo : internal={} (active={}) | external={} (active={}, count={})",
+        "Display Topo : internal={} (active={}) | external={} (active={}, count={}) | vdd={}",
         bstate.has_internal,
         bstate.internal_active,
         bstate.external_connected,
         bstate.external_active,
-        bstate.external_count
+        bstate.external_count,
+        bstate.vdd_backend.label()
     );
     if let Some(d) = disp {
         println!(

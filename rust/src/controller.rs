@@ -2,6 +2,7 @@ use crate::config::{
     AppConfig, AuraMode, FanCurve, OsBackdropMode, PerformanceMode, PowerSource, SideButtonAction,
 };
 use crate::hardware::acpi::{AsusAcpi, AsusFan, VramConfig};
+use crate::hardware::appliance::{self, ApplianceStatus};
 use crate::hardware::controllers::{self, ControllerKind, ControllerRoster};
 use crate::hardware::display::{self, BuiltInDisplayState, DisplayInfo};
 use crate::hardware::haptics;
@@ -86,6 +87,9 @@ pub struct Controller {
     last_updates_check: Mutex<Option<Instant>>,
     pub tv_wake_status: Arc<Mutex<String>>,
     last_tv_wake: Mutex<Option<Instant>>,
+    pub appliance_status: Arc<Mutex<ApplianceStatus>>,
+    pub appliance_busy: Arc<AtomicBool>,
+    appliance_api_enabled: Arc<AtomicBool>,
     pub ui_tx: Sender<UiSignal>,
     pub ui_rx: Receiver<UiSignal>,
     waker: Mutex<Option<rust_glass::Waker>>,
@@ -142,6 +146,9 @@ impl Controller {
 
         let (ui_tx, ui_rx) = unbounded();
         let stop = Arc::new(AtomicBool::new(false));
+        appliance::sync_keep_awake_on_startup();
+        let init_appliance = Arc::new(Mutex::new(appliance::query_status_fast()));
+        let api_enabled_flag = Arc::new(AtomicBool::new(config.lock().appliance_api_enabled));
 
         let ctrl = Arc::new(Self {
             acpi,
@@ -168,6 +175,9 @@ impl Controller {
             last_updates_check: Mutex::new(None),
             tv_wake_status: Arc::new(Mutex::new(String::new())),
             last_tv_wake: Mutex::new(None),
+            appliance_status: init_appliance,
+            appliance_busy: Arc::new(AtomicBool::new(false)),
+            appliance_api_enabled: api_enabled_flag,
             ui_tx,
             ui_rx,
             waker: Mutex::new(None),
@@ -257,7 +267,7 @@ impl Controller {
                         ctrl_poll.apply_auto_for_power_source(true);
                     }
 
-                    // Keep built-in / external display topology fresh every ~3s
+                    // Keep built-in / external display topology & AI Appliance telemetry fresh every ~3s
                     tick = tick.wrapping_add(1);
                     if tick % 2 == 0 {
                         let st = display::query_builtin_display_state();
@@ -266,6 +276,7 @@ impl Controller {
                         if st.internal_active != prev_active {
                             *ctrl_poll.display.lock() = display::find_internal_display();
                         }
+                        *ctrl_poll.appliance_status.lock() = appliance::query_status_fast();
                     }
 
                     std::thread::sleep(Duration::from_millis(1500));
@@ -299,6 +310,19 @@ impl Controller {
             Arc::clone(&self.dualsense_connected),
             Arc::clone(&self.controller_roster),
             Arc::clone(&self.stop),
+        );
+
+        // 4. Tailnet-only AI Appliance Mode HTTP API (127.0.0.1 + Tailscale 100.64.0.0/10)
+        let api_port = self.config.lock().appliance_api_port;
+        let ctrl_api = Arc::clone(self);
+        appliance::spawn_tailnet_api_server(
+            api_port,
+            Arc::clone(&self.stop),
+            Arc::clone(&self.appliance_api_enabled),
+            move |st| {
+                *ctrl_api.appliance_status.lock() = st.clone();
+                ctrl_api.wake_ui();
+            },
         );
 
         let ctrl_tv = Arc::clone(self);
@@ -351,7 +375,10 @@ impl Controller {
                             && c.glass_os_backdrop == OsBackdropMode::Clear
                             && c.glass_backdrop_opacity < 0.98
                     };
-                    if !enabled || !ctrl_lens.desktop_lens_excluded.load(Ordering::Relaxed) {
+                    if !enabled
+                        || !ctrl_lens.desktop_lens_excluded.load(Ordering::Relaxed)
+                        || display::is_display_powered_off()
+                    {
                         wait_or_wake(Duration::from_millis(200));
                         continue;
                     }
@@ -752,6 +779,7 @@ impl Controller {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        display::cancel_display_off_guard();
         self.notify_desktop_lens();
         let _ = self.config.lock().save();
     }
@@ -1101,12 +1129,90 @@ impl Controller {
         self.show_window();
     }
 
+    pub fn appliance_status(&self) -> ApplianceStatus {
+        self.appliance_status.lock().clone()
+    }
+
+    pub fn set_appliance_api_enabled(&self, enabled: bool) {
+        {
+            let mut c = self.config.lock();
+            c.appliance_api_enabled = enabled;
+            let _ = c.save();
+        }
+        self.appliance_api_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn set_appliance_mode_async(self: &Arc<Self>, enabled: bool, headless: bool) {
+        if self.appliance_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ctrl = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("appliance-toggle".into())
+            .spawn(move || {
+                let res = if enabled {
+                    appliance::enable_appliance_mode(headless)
+                } else {
+                    appliance::disable_appliance_mode()
+                };
+                match res {
+                    Ok(st) => {
+                        let msg = if st.active {
+                            if st.headless {
+                                format!(
+                                    "AI Appliance Headless ON • RAM {:.1} GB free",
+                                    st.ram_free_gb
+                                )
+                            } else {
+                                format!(
+                                    "AI Appliance Mode ON • RAM {:.1} GB free (stopped {} svcs)",
+                                    st.ram_free_gb,
+                                    st.stopped_services.len()
+                                )
+                            }
+                        } else {
+                            "AI Appliance Mode OFF — desktop restored".to_string()
+                        };
+                        *ctrl.appliance_status.lock() = st;
+                        if !enabled {
+                            let mode = ctrl.config.lock().active_mode;
+                            power::set_windows_power_mode(mode);
+                        }
+                        ctrl.send_toast(msg);
+                    }
+                    Err(e) => {
+                        crate::log_info!("AI Appliance toggle error: {e}");
+                        ctrl.send_toast(format!("AI Appliance error: {e}"));
+                    }
+                }
+                ctrl.appliance_busy.store(false, Ordering::SeqCst);
+                ctrl.wake_ui();
+            })
+            .ok();
+    }
+
     pub fn request_quit(&self) {
         if self.quitting.swap(true, Ordering::SeqCst) {
             return;
         }
         crate::log_info!("Quit requested — shutting down G-Helper Z13");
-        controllers::reenable_pending_ble_nodes();
+
+        // Arm failsafe watchdog FIRST so a blocked PnP/COM call can never prevent exit.
+        std::thread::Builder::new()
+            .name("quit-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_millis(350));
+                std::process::exit(0);
+            })
+            .ok();
+
+        // Hide the window immediately for instant visual feedback.
+        if let Some(hwnd) = self.resolve_hwnd() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+
         self.shutdown();
         let _ = self.ui_tx.send(UiSignal::Quit);
         self.wake_ui();
@@ -1123,11 +1229,11 @@ impl Controller {
             }
         }
 
+        // Re-enable any pending BLE nodes in a short background task without blocking quit.
         std::thread::Builder::new()
-            .name("quit-watchdog".into())
+            .name("ble-reenable-shutdown".into())
             .spawn(|| {
-                std::thread::sleep(Duration::from_millis(400));
-                std::process::exit(0);
+                controllers::reenable_pending_ble_nodes();
             })
             .ok();
     }
@@ -1349,11 +1455,14 @@ impl Controller {
     }
 
     pub fn set_internal_display_enabled(&self, enable: bool) {
+        let had_external = self.builtin_display.lock().external_connected;
         match display::set_internal_display_enabled(enable) {
             Ok(msg) => {
-                std::thread::sleep(Duration::from_millis(250));
-                self.refresh_display_info();
-                self.notify_desktop_lens();
+                if enable || had_external {
+                    std::thread::sleep(Duration::from_millis(250));
+                    self.refresh_display_info();
+                    self.notify_desktop_lens();
+                }
                 self.send_toast(msg);
             }
             Err(err) => {
@@ -1364,6 +1473,10 @@ impl Controller {
     }
 
     pub fn toggle_internal_display(&self) {
+        if display::is_display_powered_off() {
+            self.set_internal_display_enabled(true);
+            return;
+        }
         let state = display::query_builtin_display_state();
         *self.builtin_display.lock() = state.clone();
         let target_enable = !state.internal_active;
@@ -1576,6 +1689,7 @@ impl Controller {
             external_active: true,
             external_count: 1,
             internal_name: "ROG Nebula Display".into(),
+            vdd_backend: crate::hardware::display::VirtualDisplayBackend::ParsecVdd,
         };
 
         let roster = ControllerRoster {
@@ -1723,6 +1837,22 @@ impl Controller {
             last_updates_check: Mutex::new(None),
             tv_wake_status: Arc::new(Mutex::new(String::new())),
             last_tv_wake: Mutex::new(None),
+            appliance_status: Arc::new(Mutex::new(ApplianceStatus {
+                active: false,
+                headless: false,
+                ram_free_gb: 18.4,
+                ram_total_gb: 31.65,
+                commit_free_gb: 12.2,
+                commit_total_gb: 119.54,
+                vram_free_gb: Some(6.8),
+                vram_total_gb: Some(96.0),
+                tailscale_running: true,
+                stopped_services: vec![],
+                stopped_processes: vec![],
+                top_vram_procs: vec![],
+            })),
+            appliance_busy: Arc::new(AtomicBool::new(false)),
+            appliance_api_enabled: Arc::new(AtomicBool::new(true)),
             ui_tx,
             ui_rx,
             waker: Mutex::new(None),

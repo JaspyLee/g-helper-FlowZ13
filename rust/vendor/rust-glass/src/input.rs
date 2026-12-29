@@ -49,6 +49,8 @@ pub enum Event {
     PointerMoved(Vec2),
     /// The pointer left the window.
     PointerLeft,
+    /// Whether the active pointer stream comes from a touch screen (`true`) or mouse/pen (`false`).
+    Touch(bool),
     /// The primary button or a touch went down.
     PointerDown,
     /// The primary button or a touch went up.
@@ -94,6 +96,8 @@ pub struct Input {
     pub delta: Vec2,
     /// The primary button is down.
     pub down: bool,
+    /// True while the current pointer input is from a touch screen.
+    pub is_touch: bool,
     /// The primary button went down this frame.
     pub pressed: bool,
     /// The primary button went up this frame.
@@ -120,6 +124,8 @@ pub struct Input {
     last_press: f64,
     /// A press and its release in the same frame: the release waits one frame.
     deferred_up: bool,
+    /// Pointer left on the same frame as release (e.g. touch end): clear next frame.
+    deferred_left: bool,
 }
 
 impl Input {
@@ -138,6 +144,9 @@ impl Input {
         self.scroll = Vec2::ZERO;
         self.keys.clear();
         self.text.clear();
+        if std::mem::take(&mut self.deferred_left) {
+            self.pointer = None;
+        }
         if std::mem::take(&mut self.deferred_up) {
             self.released = true;
             self.down = false;
@@ -149,12 +158,18 @@ impl Input {
                         self.delta += *p - old;
                     }
                     self.pointer = Some(*p);
+                    self.deferred_left = false;
                 }
                 Event::PointerLeft => {
-                    if !self.down {
+                    if self.released || self.deferred_up {
+                        // Keep pointer valid through the release frame so touch taps
+                        // satisfy `hovered && released` for `Sense::Click`, then clear next frame.
+                        self.deferred_left = true;
+                    } else if !self.down {
                         self.pointer = None;
                     }
                 }
+                Event::Touch(t) => self.is_touch = *t,
                 Event::PointerDown => {
                     self.pressed = true;
                     self.down = true;

@@ -533,6 +533,10 @@ pub struct AppConfig {
 
     // Expandable controller roster visible slots (2..=8)
     pub visible_controller_slots: usize,
+
+    // AI Appliance Mode Tailnet HTTP API (loopback + Tailscale 100.64.0.0/10 only)
+    pub appliance_api_enabled: bool,
+    pub appliance_api_port: u16,
 }
 
 impl Default for AppConfig {
@@ -588,6 +592,8 @@ impl Default for AppConfig {
             glass_reduce_motion: false,
             tv_wake: TvWakeConfig::default(),
             visible_controller_slots: 2,
+            appliance_api_enabled: true,
+            appliance_api_port: 8787,
         }
     }
 }

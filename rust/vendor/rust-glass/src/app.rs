@@ -256,6 +256,9 @@ struct Host<A: App> {
     peaks: Peaks,
     trace: Option<Trace>,
     window_dark: Option<bool>,
+    rendered_first: bool,
+    /// Primary active touch finger id so multi-touch/mouse synthesis cannot corrupt drags.
+    active_touch: Option<u64>,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -284,6 +287,8 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         peaks: Peaks::default(),
         trace: Trace::open(),
         window_dark: None,
+        rendered_first: false,
+        active_touch: None,
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -362,6 +367,11 @@ impl<A: App> Host<A> {
 
     fn frame(&mut self) {
         let Some(live) = &mut self.live else { return };
+        if self.rendered_first && live.window.is_visible() == Some(false) {
+            self.redraw = false;
+            return;
+        }
+        self.rendered_first = true;
         let PhysicalSize { width, height } = live.window.inner_size();
         if width == 0 || height == 0 {
             return;
@@ -529,11 +539,18 @@ impl<A: App> Host<A> {
                     }
                 }
                 HostCommand::OpenUrl(u) => open_url(&u),
-                HostCommand::Close => el.exit(),
+                HostCommand::Close => {
+                    if let Some(l) = &self.live {
+                        l.window.set_visible(false);
+                    }
+                    el.exit();
+                }
                 HostCommand::Hide => {
                     if let Some(l) = &self.live {
                         l.window.set_visible(false);
                     }
+                    self.redraw = false;
+                    self.wake_at = None;
                 }
                 HostCommand::Show => {
                     if let Some(l) = &self.live {
@@ -659,9 +676,14 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         match ev {
             WindowEvent::CloseRequested => {
                 if self.app.close_requested(&mut self.ctx) {
+                    if let Some(l) = &self.live {
+                        l.window.set_visible(false);
+                    }
                     el.exit();
                     return;
                 }
+                self.run_commands(el);
+                return;
             }
             WindowEvent::RedrawRequested => {
                 self.redraw = false;
@@ -669,25 +691,73 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 dirty = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let p = position.to_logical::<f32>(ppp);
-                self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                if self.active_touch.is_some() {
+                    dirty = false;
+                } else {
+                    let p = position.to_logical::<f32>(ppp);
+                    self.events.push(Event::Touch(false));
+                    self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                }
             }
-            WindowEvent::CursorLeft { .. } => self.events.push(Event::PointerLeft),
-            WindowEvent::MouseInput { state, button, .. } => match (state, button) {
-                (ElementState::Pressed, MouseButton::Left) => self.events.push(Event::PointerDown),
-                (ElementState::Released, MouseButton::Left) => self.events.push(Event::PointerUp),
-                (ElementState::Pressed, MouseButton::Right) => self.events.push(Event::SecondaryDown),
-                _ => dirty = false,
-            },
+            WindowEvent::CursorLeft { .. } => {
+                if self.active_touch.is_some() {
+                    dirty = false;
+                } else {
+                    self.events.push(Event::PointerLeft);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if self.active_touch.is_some() {
+                    dirty = false;
+                } else {
+                    match (state, button) {
+                        (ElementState::Pressed, MouseButton::Left) => {
+                            self.events.push(Event::Touch(false));
+                            self.events.push(Event::PointerDown);
+                        }
+                        (ElementState::Released, MouseButton::Left) => {
+                            self.events.push(Event::Touch(false));
+                            self.events.push(Event::PointerUp);
+                        }
+                        (ElementState::Pressed, MouseButton::Right) => {
+                            self.events.push(Event::Touch(false));
+                            self.events.push(Event::SecondaryDown);
+                        }
+                        _ => dirty = false,
+                    }
+                }
+            }
             WindowEvent::Touch(t) => {
                 let p = t.location.to_logical::<f32>(ppp);
-                self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
                 match t.phase {
-                    winit::event::TouchPhase::Started => self.events.push(Event::PointerDown),
-                    winit::event::TouchPhase::Moved => {}
-                    _ => {
-                        self.events.push(Event::PointerUp);
-                        self.events.push(Event::PointerLeft);
+                    winit::event::TouchPhase::Started => {
+                        if self.active_touch.is_none() {
+                            self.active_touch = Some(t.id);
+                            self.events.push(Event::Touch(true));
+                            self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                            self.events.push(Event::PointerDown);
+                        } else {
+                            dirty = false;
+                        }
+                    }
+                    winit::event::TouchPhase::Moved => {
+                        if self.active_touch == Some(t.id) {
+                            self.events.push(Event::Touch(true));
+                            self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                        } else {
+                            dirty = false;
+                        }
+                    }
+                    winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => {
+                        if self.active_touch == Some(t.id) {
+                            self.active_touch = None;
+                            self.events.push(Event::Touch(true));
+                            self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                            self.events.push(Event::PointerUp);
+                            self.events.push(Event::PointerLeft);
+                        } else {
+                            dirty = false;
+                        }
                     }
                 }
             }
@@ -737,7 +807,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::Ime(Ime::Preedit(t, c)) => self.events.push(Event::Preedit(t, c)),
             WindowEvent::Ime(Ime::Disabled) => self.events.push(Event::Preedit(String::new(), None)),
-            WindowEvent::Focused(f) => self.events.push(Event::Focus(f)),
+            WindowEvent::Focused(f) => {
+                if !f {
+                    self.active_touch = None;
+                }
+                self.events.push(Event::Focus(f));
+            }
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
             WindowEvent::Moved(_) => {
                 if let Some(l) = &self.live {

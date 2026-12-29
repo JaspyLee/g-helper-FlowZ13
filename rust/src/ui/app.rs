@@ -426,7 +426,6 @@ impl GHelperApp {
                             1 => ui.ctx.minimize_window(),
                             2 => {
                                 ui.ctx.hide_window();
-                                self.ctrl.hide_window();
                             }
                             _ => {}
                         }
@@ -612,12 +611,13 @@ impl GHelperApp {
                                 .on_hover_text(ui, "Minimize to System Tray")
                                 .clicked()
                             {
-                                self.ctrl.hide_window();
+                                ui.ctx.hide_window();
                             }
                             if ui
                                 .add(Button::new("Quit").small().tinted(ROG_RED).width(80.0))
                                 .clicked()
                             {
+                                ui.ctx.host_commands.push(HostCommand::Close);
                                 self.ctrl.request_quit();
                             }
                         });
@@ -745,6 +745,8 @@ impl GHelperApp {
                                 &format!("{} Ext", bstate.external_count.max(1)),
                                 ROG_CYAN,
                             );
+                        } else if bstate.vdd_backend.is_available() {
+                            status_pill(ui, bstate.vdd_backend.label(), ROG_GREEN);
                         }
                     });
 
@@ -832,7 +834,7 @@ impl GHelperApp {
 
                     ui.separator();
 
-                    // Quick Toggle Button: Shut Off / Turn On Built-In Display
+                    // Quick Toggle Button: Shut Off / Turn On Built-In Display (works anytime)
                     ui.horizontal(|ui| {
                         if bstate.can_turn_on_internal() {
                             if ui
@@ -851,31 +853,40 @@ impl GHelperApp {
                                 self.ctrl.set_internal_display_enabled(true);
                             }
                         } else {
-                            let can_off = bstate.can_turn_off_internal();
-                            let tip = if can_off {
-                                "Turn off the internal Flow Z13 panel and output exclusively to your connected external monitor/TV."
+                            let tip = if bstate.external_connected {
+                                "Turn off the built-in Flow Z13 panel while keeping your connected external display/TV active."
+                            } else if bstate.vdd_backend.is_available() {
+                                "Physically power off the built-in Nebula panel via on-demand Virtual Display (0% idle overhead, dead-man's switch failsafe, zero Modern Standby lockups). Touch screen, press any key, click mouse, Volume, or Power to wake."
                             } else {
-                                "Safety lock: connect an external monitor or TV before shutting off the built-in display."
-                            };
-                            let btn = if can_off {
-                                Button::new("Shut Off Built-In Display")
-                                    .icon(Icon::Window)
-                                    .small()
-                                    .tinted(ROG_AMBER)
-                            } else {
-                                Button::new("Shut Off Built-In Display")
-                                    .icon(Icon::Window)
-                                    .small()
+                                "Zero-suspend blackout (0% backlight — never triggers Modern Standby). Install Parsec VDD for true physical panel power-off. Touch screen, press any key, Volume, or Power to wake."
                             };
                             if ui
-                                .add_enabled(can_off, |ui| ui.add(btn))
+                                .add(
+                                    Button::new("Shut Off Built-In Display")
+                                        .icon(Icon::Window)
+                                        .small()
+                                        .tinted(ROG_AMBER),
+                                )
                                 .on_hover_text(ui, tip)
                                 .clicked()
                             {
                                 self.ctrl.set_internal_display_enabled(false);
                             }
-                            if !can_off && bstate.has_internal {
-                                ui.caption("Needs external display");
+                            if !bstate.external_connected {
+                                if bstate.vdd_backend.is_available() {
+                                    ui.caption("Wake: Touch, key, Vol, Power");
+                                } else if ui
+                                    .add(Button::new("Get Parsec VDD").small())
+                                    .on_hover_text(
+                                        ui,
+                                        "Install the signed Parsec Virtual Display Driver once to enable true physical panel power-off without an external monitor (0% overhead when screen is on).",
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = updates::open_download_url(
+                                        crate::hardware::display::PARSEC_VDD_DOWNLOAD_URL,
+                                    );
+                                }
                             }
                         }
                     });
@@ -1016,6 +1027,160 @@ impl GHelperApp {
 
                     ui.caption("Protects battery health by capping daily charge (auto-restores after a one-time 100% fill).");
                 });
+            }
+        });
+
+        // 4. AI Appliance Mode Card (100% reversible runtime-only AI host optimization)
+        let app_st = self.ctrl.appliance_status();
+        let app_busy = self.ctrl.appliance_busy.load(Ordering::Relaxed);
+        section(ui, "AI Appliance Mode", |ui| {
+            ui.horizontal(|ui| {
+                if app_st.active {
+                    status_pill(
+                        ui,
+                        if app_st.headless {
+                            "Headless ON"
+                        } else {
+                            "Appliance ON"
+                        },
+                        if app_st.headless { ROG_AMBER } else { ROG_GREEN },
+                    );
+                } else {
+                    status_pill(ui, "Desktop Mode", ROG_CYAN);
+                }
+                status_pill(
+                    ui,
+                    if app_st.tailscale_running {
+                        "Tailscale OK"
+                    } else {
+                        "Tailscale Off"
+                    },
+                    if app_st.tailscale_running {
+                        ROG_GREEN
+                    } else {
+                        ROG_RED
+                    },
+                );
+                status_pill(
+                    ui,
+                    &format!(
+                        "RAM {:.1}/{:.1} GB Free",
+                        app_st.ram_free_gb, app_st.ram_total_gb
+                    ),
+                    ROG_CYAN,
+                );
+                status_pill(
+                    ui,
+                    &format!("Commit {:.1} GB Free", app_st.commit_free_gb),
+                    if app_st.commit_free_gb < 6.0 {
+                        ROG_AMBER
+                    } else {
+                        ROG_GREEN
+                    },
+                );
+            });
+
+            ui.horizontal(|ui| {
+                if app_st.active {
+                    if ui
+                        .add_enabled(!app_busy, |ui| {
+                            ui.add(
+                                Button::new(if app_busy {
+                                    "Restoring..."
+                                } else {
+                                    "Disable & Restore Desktop"
+                                })
+                                .small()
+                                .prominent(),
+                            )
+                        })
+                        .on_hover_text(
+                            ui,
+                            "Restore prior power settings, restart stopped services, relaunch Explorer if stopped, and wake the built-in display.",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.set_appliance_mode_async(false, false);
+                    }
+                    if !app_st.headless
+                        && ui
+                            .add_enabled(!app_busy, |ui| {
+                                ui.add(
+                                    Button::new("Go Headless (Panel Off)")
+                                        .small()
+                                        .tinted(ROG_AMBER),
+                                )
+                            })
+                            .on_hover_text(
+                                ui,
+                                "Also stops explorer.exe (reducing DWM VRAM footprint) and physically powers off the built-in Nebula panel via Parsec VDD.",
+                            )
+                            .clicked()
+                    {
+                        self.ctrl.set_appliance_mode_async(true, true);
+                    }
+                } else {
+                    if ui
+                        .add_enabled(!app_busy, |ui| {
+                            ui.add(
+                                Button::new(if app_busy {
+                                    "Applying..."
+                                } else {
+                                    "Enable AI Appliance Mode"
+                                })
+                                .small()
+                                .tinted(ROG_GREEN),
+                            )
+                        })
+                        .on_hover_text(
+                            ui,
+                            "Runtime-only: stops non-essential RAM/VRAM bloat and background services, sets Best Performance + no idle sleep, while keeping Tailscale, networking, RDP/SSH, and local AI engines untouched.",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.set_appliance_mode_async(true, false);
+                    }
+                    if ui
+                        .add_enabled(!app_busy, |ui| {
+                            ui.add(
+                                Button::new("Enable Headless (Panel Off)")
+                                    .small()
+                                    .tinted(ROG_AMBER),
+                            )
+                        })
+                        .on_hover_text(
+                            ui,
+                            "Enables AI Appliance Mode, stops explorer.exe to reclaim DWM/Shell RAM & VRAM, and physically powers off the Nebula panel via Parsec VDD.",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.set_appliance_mode_async(true, true);
+                    }
+                }
+
+                let mut api_on = cfg.appliance_api_enabled;
+                let api_lbl = format!("Tailnet API (:{} )", cfg.appliance_api_port)
+                    .replace(" )", ")");
+                if ui
+                    .add(Toggle::new(&mut api_on).label(&api_lbl))
+                    .on_hover_text(
+                        ui,
+                        "Exposes GET /sm-api/appliance/status and POST /sm-api/appliance/mode strictly to localhost and Tailscale (100.64.0.0/10).",
+                    )
+                    .changed()
+                {
+                    self.ctrl.set_appliance_api_enabled(api_on);
+                }
+            });
+
+            if app_st.active {
+                ui.caption(&format!(
+                    "Runtime-only active • Stopped {} service(s) & {} background app(s) • Reboot always restores desktop",
+                    app_st.stopped_services.len(),
+                    app_st.stopped_processes.len()
+                ));
+            } else {
+                ui.caption("Reversible headless/network AI host preset — frees desktop RAM & VRAM while preserving Tailscale, RDP/SSH, and local AI engines.");
             }
         });
     }
@@ -2489,6 +2654,7 @@ impl GHelperApp {
                     && ui.prominent_button("Relaunch as Admin").clicked()
                     && services::relaunch_as_admin()
                 {
+                    ui.ctx.host_commands.push(HostCommand::Close);
                     self.ctrl.request_quit();
                 }
             });
@@ -2600,7 +2766,6 @@ impl App for GHelperApp {
             return true;
         }
         ctx.hide_window();
-        self.ctrl.hide_window();
         false
     }
 
@@ -2715,7 +2880,9 @@ impl App for GHelperApp {
         self.draw_sidebar(ctx, side_rect);
         self.draw_resize_handles(ctx);
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if !crate::hardware::display::is_display_powered_off() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
     }
 }
 
@@ -2985,6 +3152,49 @@ mod tests {
             max_spread > 40,
             "expected vivid refracted color spread across glass lens, got max_spread={max_spread}"
         );
+    }
+
+    struct TouchTapButtonApp {
+        clicks: usize,
+    }
+
+    impl App for TouchTapButtonApp {
+        fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+            region(ctx, "touch_test", rect(20.0, 20.0, 160.0, 80.0), |ui| {
+                if ui.add(Button::new("Close").width(120.0)).clicked() {
+                    self.clicks += 1;
+                    ui.ctx.host_commands.push(HostCommand::Close);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn touch_tap_same_frame_release_and_leave_still_clicks_button() {
+        use rust_glass::input::Event;
+
+        let Ok(mut h) = Headless::new(200, 120, 1.0) else {
+            return;
+        };
+        let mut app = TouchTapButtonApp { clicks: 0 };
+        h.step(&mut app, 1.0 / 60.0, &[]);
+        // Simulate touchscreen tap: TouchPhase::Started -> PointerMoved + PointerDown
+        h.step(
+            &mut app,
+            1.0 / 60.0,
+            &[Event::PointerMoved(vec2(60.0, 38.0)), Event::PointerDown],
+        );
+        // Simulate touchscreen lift: TouchPhase::Ended -> PointerMoved + PointerUp + PointerLeft
+        h.step(
+            &mut app,
+            1.0 / 60.0,
+            &[
+                Event::PointerMoved(vec2(60.0, 38.0)),
+                Event::PointerUp,
+                Event::PointerLeft,
+            ],
+        );
+        assert_eq!(app.clicks, 1, "touchscreen tap must fire button click");
     }
 
     #[test]
