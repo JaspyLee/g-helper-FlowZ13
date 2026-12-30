@@ -20,6 +20,7 @@ use crate::hardware::tv_wake::{self, TvWakeTrigger};
 use crate::hardware::updates::{self, UpdatesSnapshot};
 use crate::hardware::webos;
 use crate::modules::ds_bt_mic::DsBtMicManager;
+use crate::wall_power::{PowerTelemetryInput, WallPowerEstimate, WallPowerTracker};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -90,6 +91,8 @@ pub struct Controller {
     pub controller_feedback: Arc<Mutex<String>>,
     pub controller_busy: Arc<AtomicBool>,
     pub ds_bt_mic: Arc<DsBtMicManager>,
+    pub wall_power: Arc<Mutex<WallPowerTracker>>,
+    pub wall_power_est: Arc<Mutex<Option<WallPowerEstimate>>>,
     pub updates_snapshot: Arc<Mutex<UpdatesSnapshot>>,
     pub updates_loading: Arc<AtomicBool>,
     last_updates_check: Mutex<Option<Instant>>,
@@ -138,6 +141,12 @@ impl Controller {
         let matrix = Arc::new(MatrixControl::detect());
         let config = Arc::new(Mutex::new(AppConfig::load()));
         let ds_bt_mic = Arc::new(DsBtMicManager::new(config.lock().ds_bt_mic.clone()));
+        let wall_power = {
+            let wp_cfg = &config.lock().wall_power;
+            Arc::new(Mutex::new(WallPowerTracker::new(
+                wp_cfg.preset.to_profile(wp_cfg.psu_rated_w),
+            )))
+        };
         let sensors_snap = Arc::new(Mutex::new(sensors_snap));
         let display_info = Arc::new(Mutex::new(display::find_primary_display()));
         let services_cache = Arc::new(Mutex::new(services::query_asus_services(true)));
@@ -168,6 +177,8 @@ impl Controller {
             controller_feedback: Arc::new(Mutex::new(String::new())),
             controller_busy: Arc::new(AtomicBool::new(false)),
             ds_bt_mic,
+            wall_power,
+            wall_power_est: Arc::new(Mutex::new(None)),
             updates_snapshot: Arc::new(Mutex::new(UpdatesSnapshot::default())),
             updates_loading: Arc::new(AtomicBool::new(false)),
             last_updates_check: Mutex::new(None),
@@ -187,6 +198,8 @@ impl Controller {
         });
 
         ctrl.init_hardware();
+        let initial_snap = ctrl.sensors.lock().clone();
+        ctrl.update_wall_power_from_snapshot(&initial_snap);
         ctrl.start_background_tasks();
         ctrl
     }
@@ -243,7 +256,8 @@ impl Controller {
                         &ctrl_poll.mobo,
                         &ctrl_poll.gpu,
                     );
-                    *ctrl_poll.sensors.lock() = snap;
+                    *ctrl_poll.sensors.lock() = snap.clone();
+                    ctrl_poll.update_wall_power_from_snapshot(&snap);
                     std::thread::sleep(Duration::from_millis(1500));
                 }
             })
@@ -1418,6 +1432,59 @@ impl Controller {
             cfg.aura_saturation_pct,
             cfg.aura_hyper_saturation,
         )
+    }
+
+    pub fn update_wall_power_from_snapshot(&self, snap: &SensorSnapshot) {
+        let (wp_cfg, active_ppt_w, disp_hz) = {
+            let c = self.config.lock();
+            let ppt = c.profile(c.active_mode).ppt_watts as f32;
+            let hz = self.display.lock().as_ref().map(|d| d.current_hz);
+            (c.wall_power.clone(), ppt, hz)
+        };
+        if !wp_cfg.enabled {
+            return;
+        }
+        let mut fan_rpms = Vec::new();
+        for rpm in [
+            snap.mobo.cpu_fan_rpm,
+            snap.mobo.chassis_fan_rpm,
+            snap.mobo.aio_pump_rpm,
+            snap.mobo.vrm_fan_rpm,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fan_rpms.push(rpm);
+        }
+        let input = PowerTelemetryInput {
+            apu_package_w: snap.cpu.ppt_w,
+            dgpu_power_w: snap.gpu.as_ref().and_then(|g| g.power_w),
+            configured_tdp_w: Some(active_ppt_w),
+            cpu_temp_c: snap.cpu.temp_c,
+            fan_rpms,
+            builtin_display_on: false,
+            display_hz: disp_hz,
+            peripherals_w: wp_cfg.peripherals_w as f32,
+            supply: wp_cfg.supply,
+            ..Default::default()
+        };
+        let est = self.wall_power.lock().update(&input);
+        *self.wall_power_est.lock() = Some(est);
+    }
+
+    pub fn sync_wall_power_config(&self) {
+        let wp_cfg = self.config.lock().wall_power.clone();
+        self.wall_power
+            .lock()
+            .set_profile(wp_cfg.preset.to_profile(wp_cfg.psu_rated_w));
+        let snap = self.sensors.lock().clone();
+        self.update_wall_power_from_snapshot(&snap);
+    }
+
+    pub fn reset_wall_power_session(&self) {
+        self.wall_power.lock().reset_session();
+        let snap = self.sensors.lock().clone();
+        self.update_wall_power_from_snapshot(&snap);
     }
 
     pub fn refresh_services(&self) {

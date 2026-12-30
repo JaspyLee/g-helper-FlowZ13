@@ -658,6 +658,77 @@ impl Default for DsBtMicConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WallPowerPreset {
+    Desktop9800x3d,
+    RogAllyX,
+    RogFlowZ13,
+    GenericDesktop,
+}
+
+impl WallPowerPreset {
+    pub const ALL: [WallPowerPreset; 4] = [
+        WallPowerPreset::Desktop9800x3d,
+        WallPowerPreset::RogAllyX,
+        WallPowerPreset::RogFlowZ13,
+        WallPowerPreset::GenericDesktop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WallPowerPreset::Desktop9800x3d => "9800X3D + RTX 5070 Ti",
+            WallPowerPreset::RogAllyX => "ROG Ally X",
+            WallPowerPreset::RogFlowZ13 => "ROG Flow Z13",
+            WallPowerPreset::GenericDesktop => "Generic Desktop",
+        }
+    }
+
+    pub fn to_profile(self, psu_rated_w: u32) -> g_helper_x3d::wall_power::PlatformProfile {
+        let mut p = match self {
+            WallPowerPreset::Desktop9800x3d => {
+                g_helper_x3d::wall_power::PlatformProfile::desktop_9800x3d_rtx5070ti()
+            }
+            WallPowerPreset::RogAllyX => {
+                g_helper_x3d::wall_power::PlatformProfile::rog_ally_x()
+            }
+            WallPowerPreset::RogFlowZ13 => {
+                g_helper_x3d::wall_power::PlatformProfile::rog_flow_z13()
+            }
+            WallPowerPreset::GenericDesktop => {
+                g_helper_x3d::wall_power::PlatformProfile::generic_desktop()
+            }
+        };
+        if psu_rated_w >= 45 {
+            p.psu_rated_w = psu_rated_w as f32;
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallPowerConfig {
+    pub enabled: bool,
+    pub preset: WallPowerPreset,
+    pub supply: g_helper_x3d::wall_power::SupplyMode,
+    pub psu_rated_w: u32,
+    pub peripherals_w: u8,
+    pub kwh_cost_cents: u8,
+}
+
+impl Default for WallPowerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: WallPowerPreset::Desktop9800x3d,
+            supply: g_helper_x3d::wall_power::SupplyMode::AtxPsu80PlusGold,
+            psu_rated_w: 850,
+            peripherals_w: 8,
+            kwh_cost_cents: 16,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -702,6 +773,7 @@ pub struct AppConfig {
 
     // Modular Components (Modules tab)
     pub ds_bt_mic: DsBtMicConfig,
+    pub wall_power: WallPowerConfig,
 
     // Expandable controller roster visible slots (2..=8)
     pub visible_controller_slots: usize,
@@ -746,6 +818,7 @@ impl Default for AppConfig {
             glass_reduce_motion: false,
             tv_wake: TvWakeConfig::default(),
             ds_bt_mic: DsBtMicConfig::default(),
+            wall_power: WallPowerConfig::default(),
             visible_controller_slots: 2,
         }
     }
@@ -799,6 +872,9 @@ impl AppConfig {
         }
         self.visible_controller_slots = self.visible_controller_slots.clamp(2, 8);
         self.ds_bt_mic.mic_volume_pct = self.ds_bt_mic.mic_volume_pct.min(100);
+        self.wall_power.psu_rated_w = self.wall_power.psu_rated_w.clamp(45, 2000);
+        self.wall_power.peripherals_w = self.wall_power.peripherals_w.min(100);
+        self.wall_power.kwh_cost_cents = self.wall_power.kwh_cost_cents.clamp(1, 100);
         if self.aura_saturation_pct > 100 {
             self.aura_saturation_pct = (self.aura_saturation_pct / 2).min(100);
         }

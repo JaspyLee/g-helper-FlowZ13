@@ -1,9 +1,11 @@
 use crate::config::{
     AuraMode, AuraRyuoStyle, AuraSpeed, CalibrationPattern, DsMicInputSource, FirePalette,
     MatrixMode, MatrixTelemetrySource, OsBackdropMode, PerformanceMode, TvWakeMethod,
+    WallPowerPreset,
 };
 use crate::controller::{Controller, UiSignal};
 use crate::modules::{ds_bt_mic, REGISTERED_MODULES};
+use crate::wall_power::{PowerConfidence, SupplyMode};
 use crate::hardware::controllers::{
     ControllerTransport, MAX_BT_CONTROLLERS, MAX_TOTAL_CONTROLLERS,
 };
@@ -2520,14 +2522,154 @@ impl GHelperApp {
         let devices = self.ctrl.ds_bt_mic.devices();
 
         section(ui, "Modular Components", |ui| {
-            ui.caption("Self-contained hardware & audio subroutines built directly into G-Helper X3D.");
-            if let Some(m) = REGISTERED_MODULES.first() {
+            ui.caption("Self-contained hardware, audio & power subroutines built directly into G-Helper X3D.");
+            for m in REGISTERED_MODULES {
                 ui.horizontal(|ui| {
                     status_pill(ui, m.category, ROG_CYAN);
                     ui.strong(m.name);
                     ui.caption(&format!("v{}", m.version));
                 });
                 ui.caption(m.description);
+            }
+        });
+
+        section(ui, "Wall Power Estimator (Telemetry + Fuzzy Inference)", |ui| {
+            let mut wp_dirty = false;
+            let est_opt = self.ctrl.wall_power_est.lock().clone();
+
+            if let Some(ref est) = est_opt {
+                let conf_col = match est.confidence {
+                    PowerConfidence::ExactTelemetry => ROG_GREEN,
+                    PowerConfidence::PartialTelemetry => ROG_CYAN,
+                    PowerConfidence::FuzzyInferred => ROG_AMBER,
+                };
+                let daily_cost = est.daily_kwh * (cfg.wall_power.kwh_cost_cents as f32 / 100.0);
+                ui.horizontal(|ui| {
+                    status_pill(ui, &format!("{:.1} W Wall", est.wall_w), ROG_GREEN);
+                    status_pill(ui, est.confidence.label(), conf_col);
+                    status_pill(
+                        ui,
+                        &format!("PSU {:.0}%", est.psu_efficiency * 100.0),
+                        ROG_CYAN,
+                    );
+                    status_pill(ui, &format!("${daily_cost:.2}/day"), ROG_AMBER);
+                });
+
+                ui.caption(&format!(
+                    "Band: {:.0}-{:.0} W  |  Avg {:.1} W  |  Peak {:.1} W  |  Session {:.2} Wh  |  {:.2} kWh/day",
+                    est.wall_low_w,
+                    est.wall_high_w,
+                    est.avg_wall_w,
+                    est.peak_wall_w,
+                    est.session_wh,
+                    est.daily_kwh
+                ));
+
+                ui.grid(3, 8.0, |ui, c_idx| match c_idx {
+                    0 => {
+                        ui.caption(&format!(
+                            "CPU/APU: {:.1} W{}",
+                            est.breakdown.apu_w,
+                            if est.inferred_apu { " (est)" } else { "" }
+                        ));
+                        ui.caption(&format!("GPU: {:.1} W", est.breakdown.dgpu_w));
+                    }
+                    1 => {
+                        ui.caption(&format!("Board+RAM: {:.1} W", est.breakdown.board_and_ram_w));
+                        ui.caption(&format!("Fans: {:.1} W", est.breakdown.fans_w));
+                    }
+                    _ => {
+                        ui.caption(&format!(
+                            "Disp+Periph: {:.1} W",
+                            est.breakdown.display_w + est.breakdown.peripherals_w
+                        ));
+                        ui.caption(&format!(
+                            "VRM+PSU Loss: {:.1} W",
+                            est.breakdown.vrm_loss_w + est.breakdown.psu_loss_w
+                        ));
+                    }
+                });
+            } else {
+                ui.caption("Waiting for first sensor sample...");
+            }
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(Checkbox::new(&mut cfg.wall_power.enabled, "Enable Wall Power Tracker"))
+                    .changed()
+                {
+                    wp_dirty = true;
+                }
+                if ui.add(Button::new("Reset Session").small()).clicked() {
+                    self.ctrl.reset_wall_power_session();
+                }
+            });
+
+            ui.grid(2, 10.0, |ui, c_idx| {
+                if c_idx == 0 {
+                    ui.horizontal(|ui| {
+                        ui.caption("Platform:");
+                        let mut p_idx = WallPowerPreset::ALL
+                            .iter()
+                            .position(|&p| p == cfg.wall_power.preset)
+                            .unwrap_or(0);
+                        let p_labels: Vec<&str> =
+                            WallPowerPreset::ALL.iter().map(|p| p.label()).collect();
+                        if ComboBox::new(&mut p_idx, &p_labels).width(175.0).show(ui) {
+                            cfg.wall_power.preset = WallPowerPreset::ALL[p_idx];
+                            wp_dirty = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.caption("Supply:");
+                        let mut s_idx = SupplyMode::ALL
+                            .iter()
+                            .position(|&s| s == cfg.wall_power.supply)
+                            .unwrap_or(0);
+                        let s_labels: Vec<&str> =
+                            SupplyMode::ALL.iter().map(|s| s.label()).collect();
+                        if ComboBox::new(&mut s_idx, &s_labels).width(155.0).show(ui) {
+                            cfg.wall_power.supply = SupplyMode::ALL[s_idx];
+                            wp_dirty = true;
+                        }
+                    });
+                }
+            });
+
+            ui.grid(2, 10.0, |ui, c_idx| {
+                if c_idx == 0 {
+                    if labeled_slider_u8(
+                        ui,
+                        "Accessories",
+                        &mut cfg.wall_power.peripherals_w,
+                        0..=60,
+                        "W",
+                    )
+                    .changed()
+                    {
+                        wp_dirty = true;
+                    }
+                } else if labeled_slider_u8(
+                    ui,
+                    "Power Rate",
+                    &mut cfg.wall_power.kwh_cost_cents,
+                    1..=60,
+                    "¢/kWh",
+                )
+                .changed()
+                {
+                    wp_dirty = true;
+                }
+            });
+
+            if wp_dirty {
+                {
+                    let mut lock = self.ctrl.config.lock();
+                    lock.wall_power = cfg.wall_power.clone();
+                    let _ = lock.save();
+                }
+                self.ctrl.sync_wall_power_config();
             }
         });
 

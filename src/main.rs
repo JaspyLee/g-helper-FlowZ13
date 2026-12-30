@@ -3,6 +3,7 @@
 mod config;
 mod controller;
 pub use g_helper_x3d::gta_hud;
+pub use g_helper_x3d::wall_power;
 mod hardware;
 mod logger;
 mod modules;
@@ -134,6 +135,53 @@ fn main() {
                 }
                 return;
             }
+            "--wall-power" | "wall-power" => {
+                attach_parent_console();
+                let cfg = AppConfig::load();
+                let ryzen = RyzenControl::new();
+                let mobo = MoboControl::new();
+                let gpu = GpuControl::new();
+                let snap = hardware::sensors::read_sensors(&ryzen, &mobo, &gpu);
+                let mut tracker = wall_power::WallPowerTracker::new(
+                    cfg.wall_power.preset.to_profile(cfg.wall_power.psu_rated_w),
+                );
+                let fan_rpms: Vec<u32> = [
+                    snap.mobo.cpu_fan_rpm,
+                    snap.mobo.chassis_fan_rpm,
+                    snap.mobo.aio_pump_rpm,
+                    snap.mobo.vrm_fan_rpm,
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let est = tracker.update(&wall_power::PowerTelemetryInput {
+                    apu_package_w: snap.cpu.ppt_w,
+                    dgpu_power_w: snap.gpu.as_ref().and_then(|g| g.power_w),
+                    configured_tdp_w: Some(cfg.profile(cfg.active_mode).ppt_watts as f32),
+                    cpu_temp_c: snap.cpu.temp_c,
+                    fan_rpms,
+                    peripherals_w: cfg.wall_power.peripherals_w as f32,
+                    supply: cfg.wall_power.supply,
+                    ..Default::default()
+                });
+                println!(
+                    "Wall: {:.1} W ({:.0}..{:.0} W) [{}] | PSU {:.1}% | Daily {:.2} kWh\n  CPU={:.1}W GPU={:.1}W Board={:.1}W Fans={:.1}W Periph={:.1}W VRM={:.1}W PSU_loss={:.1}W",
+                    est.wall_w,
+                    est.wall_low_w,
+                    est.wall_high_w,
+                    est.confidence.label(),
+                    est.psu_efficiency * 100.0,
+                    est.daily_kwh,
+                    est.breakdown.apu_w,
+                    est.breakdown.dgpu_w,
+                    est.breakdown.board_and_ram_w,
+                    est.breakdown.fans_w,
+                    est.breakdown.peripherals_w,
+                    est.breakdown.vrm_loss_w,
+                    est.breakdown.psu_loss_w,
+                );
+                return;
+            }
             "--help" | "-h" => {
                 attach_parent_console();
                 println!(
@@ -148,6 +196,7 @@ fn main() {
                      g-helper-x3d --ds-mic-probe      Probe DualSense BT 0x31 mic packets (3s)\n  \
                      g-helper-x3d --ds-mic-devices    List WASAPI render endpoints & Opus DLL\n  \
                      g-helper-x3d --ds-mic-hidhide    Register exe with HidHideCLI --app-reg\n  \
+                     g-helper-x3d --wall-power        Estimate live AC wall power & breakdown\n  \
                      g-helper-x3d --info              Print live 9800X3D desktop diagnostics",
                     env!("CARGO_PKG_VERSION")
                 );
