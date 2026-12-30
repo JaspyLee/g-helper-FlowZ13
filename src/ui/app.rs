@@ -2133,6 +2133,16 @@ impl GHelperApp {
                             dirty = true;
                         }
                     });
+
+                    if ui
+                        .add(Checkbox::new(
+                            &mut m_cfg.edge_fade,
+                            "Edge Fade (1.5–2 px outer vignette)",
+                        ))
+                        .changed()
+                    {
+                        dirty = true;
+                    }
                 });
             }
         });

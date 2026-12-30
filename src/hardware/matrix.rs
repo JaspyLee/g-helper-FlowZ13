@@ -1428,7 +1428,7 @@ impl MatrixRenderer {
                 let (nx, ny) = physical_led_norm(c, r);
                 let (ux, uy) = rotate_to_upright(nx, ny, cfg.rotation_deg, cfg.flip_h);
 
-                let rgb = match cfg.mode {
+                let mut rgb = match cfg.mode {
                     MatrixMode::Off => [0.0; 3],
                     MatrixMode::AlignCalibration => {
                         sample_calibration_pattern(ux, uy, cfg.calibration_pattern)
@@ -1481,6 +1481,13 @@ impl MatrixRenderer {
                         apply_sat_gamma(raw, cfg.screen_saturation, cfg.screen_gamma)
                     }),
                 };
+
+                if cfg.edge_fade {
+                    let fade = matrix_edge_fade_factor(nx, ny);
+                    rgb[0] *= fade;
+                    rgb[1] *= fade;
+                    rgb[2] *= fade;
+                }
 
                 grid[r][c] = apply_matrix_brightness(rgb, cfg.brightness_pct);
             }
@@ -1613,6 +1620,23 @@ impl MatrixRenderer {
 /// Maps normalized `[0.0, 1.0]` RGB values through the RYUO III brightness curve (`0..=150%`):
 /// - `0%`: complete blackout (`[0, 0, 0]`).
 /// - `1..=100%`: linear ramp starting at `0.11` (the old `25%` visibility threshold) up to `1.00`.
+/// Maps normalized physical `(nx, ny)` radius to a smooth 1.5-2 LED outer-rim vignette.
+#[inline]
+pub fn matrix_edge_fade_factor(nx: f32, ny: f32) -> f32 {
+    let r = (nx * nx + ny * ny).sqrt();
+    let r_inner = 0.75f32;
+    let r_outer = 1.06f32;
+    if r <= r_inner {
+        1.0
+    } else if r >= r_outer {
+        0.0
+    } else {
+        let t = (r - r_inner) / (r_outer - r_inner);
+        let s = t * t * (3.0 - 2.0 * t);
+        (1.0 - s).clamp(0.0, 1.0)
+    }
+}
+
 /// Maps unified `0..=100%` animation speed slider to a `0.15x..=2.0x` multiplier (`50%` ~= `1.08x`).
 #[inline]
 pub fn matrix_speed_mult(speed_pct: u8) -> f32 {
@@ -3428,6 +3452,43 @@ mod tests {
         assert!(
             corner[2] >= 0.45,
             "multi-ground strike should flash the whole screen: {corner:?}"
+        );
+    }
+
+    #[test]
+    fn edge_fade_preserves_center_and_softens_outer_rim() {
+        assert_eq!(matrix_edge_fade_factor(0.0, 0.0), 1.0);
+        assert_eq!(matrix_edge_fade_factor(0.5, 0.5), 1.0);
+        let mid_rim = matrix_edge_fade_factor(0.85, 0.0);
+        assert!(
+            mid_rim > 0.5 && mid_rim < 0.9,
+            "expected ~1.5px inner rim fade in 0.5..0.9, got {mid_rim}"
+        );
+        let outer_rim = matrix_edge_fade_factor(1.0, 0.0);
+        assert!(
+            outer_rim < 0.25,
+            "expected outermost rim LED fade < 0.25, got {outer_rim}"
+        );
+
+        let mut renderer = MatrixRenderer::new();
+        let cfg = MatrixConfig {
+            enabled: true,
+            mode: MatrixMode::StaticColor,
+            color_primary: [255, 255, 255],
+            brightness_pct: 100,
+            edge_fade: true,
+            ..Default::default()
+        };
+        let grid = renderer.render_grid(&cfg, &SensorSnapshot::default());
+        assert!(
+            grid[7][11][0] >= 200,
+            "center LED should stay bright: {:?}",
+            grid[7][11]
+        );
+        assert!(
+            grid[15][10][0] < 80,
+            "outer rim LED should be strongly dimmed: {:?}",
+            grid[15][10]
         );
     }
 }
