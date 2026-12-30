@@ -162,15 +162,17 @@ fn main() {
                     fan_rpms,
                     peripherals_w: cfg.wall_power.peripherals_w as f32,
                     supply: cfg.wall_power.supply,
+                    wall_path: cfg.wall_power.wall_path,
                     ..Default::default()
                 });
                 println!(
-                    "Wall: {:.1} W ({:.0}..{:.0} W) [{}] | PSU {:.1}% | Daily {:.2} kWh\n  CPU={:.1}W GPU={:.1}W Board={:.1}W Fans={:.1}W Periph={:.1}W VRM={:.1}W PSU_loss={:.1}W",
+                    "Wall: {:.1} W ({:.0}..{:.0} W) [{}] | PSU {:.1}% | E2E {:.1}% | Daily {:.2} kWh\n  CPU={:.1}W GPU={:.1}W Board={:.1}W Fans={:.1}W Periph={:.1}W | Losses: VRM={:.1}W Cable/Mobo={:.1}W PSU={:.1}W Outlet/Cord={:.1}W",
                     est.wall_w,
                     est.wall_low_w,
                     est.wall_high_w,
                     est.confidence.label(),
                     est.psu_efficiency * 100.0,
+                    est.end_to_end_efficiency * 100.0,
                     est.daily_kwh,
                     est.breakdown.apu_w,
                     est.breakdown.dgpu_w,
@@ -178,7 +180,9 @@ fn main() {
                     est.breakdown.fans_w,
                     est.breakdown.peripherals_w,
                     est.breakdown.vrm_loss_w,
+                    est.breakdown.cable_and_mobo_loss_w,
                     est.breakdown.psu_loss_w,
+                    est.breakdown.outlet_and_cord_loss_w,
                 );
                 return;
             }

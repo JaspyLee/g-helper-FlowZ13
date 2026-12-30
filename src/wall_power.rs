@@ -64,6 +64,45 @@ impl SupplyMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WallPathMode {
+    DirectOutlet,
+    #[default]
+    SurgeProtector,
+    LineInteractiveUps,
+}
+
+impl WallPathMode {
+    pub const ALL: [WallPathMode; 3] = [
+        WallPathMode::DirectOutlet,
+        WallPathMode::SurgeProtector,
+        WallPathMode::LineInteractiveUps,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WallPathMode::DirectOutlet => "Direct Wall Outlet",
+            WallPathMode::SurgeProtector => "Surge Strip",
+            WallPathMode::LineInteractiveUps => "UPS (Battery Backup)",
+        }
+    }
+
+    /// AC power cord, surge strip / UPS pass-through, and wall outlet contact losses (120 V nominal).
+    pub fn outlet_loss_w(self, psu_ac_in_w: f32) -> f32 {
+        if psu_ac_in_w <= 0.0 {
+            return 0.0;
+        }
+        let ac_current = (psu_ac_in_w / 120.0).max(0.0);
+        match self {
+            WallPathMode::DirectOutlet => 0.30 + ac_current * ac_current * 0.18,
+            WallPathMode::SurgeProtector => 1.20 + ac_current * ac_current * 0.32,
+            WallPathMode::LineInteractiveUps => {
+                9.00 + psu_ac_in_w * 0.030 + ac_current * ac_current * 0.35
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PowerConfidence {
     ExactTelemetry,
@@ -89,6 +128,8 @@ pub struct PlatformProfile {
     pub base_board_w: f32,
     pub vrm_efficiency: f32,
     pub psu_rated_w: f32,
+    pub psu_quiescent_w: f32,
+    pub dc_harness_ohm: f32,
     pub default_supply: SupplyMode,
     pub display_base_w: f32,
     pub display_hz_extra_w: f32,
@@ -108,6 +149,8 @@ impl PlatformProfile {
             base_board_w: 36.0, // Chipset, DDR5, NVMe, RGB/Matrix, USB
             vrm_efficiency: 0.91,
             psu_rated_w: 850.0,
+            psu_quiescent_w: 5.5,
+            dc_harness_ohm: 0.018,
             default_supply: SupplyMode::AtxPsu80PlusGold,
             display_base_w: 0.0,
             display_hz_extra_w: 0.0,
@@ -127,6 +170,8 @@ impl PlatformProfile {
             base_board_w: 4.5,
             vrm_efficiency: 0.90,
             psu_rated_w: 65.0,
+            psu_quiescent_w: 0.9,
+            dc_harness_ohm: 0.085,
             default_supply: SupplyMode::UsbCPd,
             display_base_w: 3.2,
             display_hz_extra_w: 1.1,
@@ -146,6 +191,8 @@ impl PlatformProfile {
             base_board_w: 9.0,
             vrm_efficiency: 0.90,
             psu_rated_w: 130.0,
+            psu_quiescent_w: 1.2,
+            dc_harness_ohm: 0.075,
             default_supply: SupplyMode::UsbCPd,
             display_base_w: 5.4,
             display_hz_extra_w: 1.8,
@@ -165,6 +212,8 @@ impl PlatformProfile {
             base_board_w: 32.0,
             vrm_efficiency: 0.90,
             psu_rated_w: 750.0,
+            psu_quiescent_w: 5.0,
+            dc_harness_ohm: 0.020,
             default_supply: SupplyMode::AtxPsu80PlusGold,
             display_base_w: 0.0,
             display_hz_extra_w: 0.0,
@@ -191,6 +240,7 @@ pub struct PowerTelemetryInput {
     pub battery_charge_w: Option<f32>,
     pub peripherals_w: f32,
     pub supply: SupplyMode,
+    pub wall_path: WallPathMode,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -202,9 +252,17 @@ pub struct PowerBreakdown {
     pub fans_w: f32,
     pub peripherals_w: f32,
     pub vrm_loss_w: f32,
+    pub cable_and_mobo_loss_w: f32,
     pub psu_loss_w: f32,
+    pub outlet_and_cord_loss_w: f32,
     pub battery_charge_w: f32,
     pub dc_system_w: f32,
+}
+
+impl PowerBreakdown {
+    pub fn total_delivery_losses_w(&self) -> f32 {
+        self.vrm_loss_w + self.cable_and_mobo_loss_w + self.psu_loss_w + self.outlet_and_cord_loss_w
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -218,6 +276,7 @@ pub struct WallPowerEstimate {
     pub avg_wall_w: f32,
     pub peak_wall_w: f32,
     pub psu_efficiency: f32,
+    pub end_to_end_efficiency: f32,
     pub confidence: PowerConfidence,
     pub inferred_apu: bool,
 }
@@ -335,22 +394,50 @@ impl WallPowerTracker {
         let peripherals_w = input.peripherals_w.max(0.0);
         let board_and_ram_w = p.base_board_w;
 
-        // CPU/APU VRM loss + partial motherboard rail loss for dGPU PCIe slot
+        // 1. Motherboard VRM & auxiliary DC-DC buck losses (chipset/RAM/NVMe/peripherals)
         let vrm_eff = p.vrm_efficiency.clamp(0.75, 0.98);
-        let vrm_loss_w = (apu_w + dgpu_w * 0.35) * ((1.0 / vrm_eff) - 1.0);
+        let vrm_loss_w = (apu_w + dgpu_w * 0.35) * ((1.0 / vrm_eff) - 1.0)
+            + (board_and_ram_w + peripherals_w) * 0.08;
 
-        let dc_system_w = apu_w + dgpu_w + board_and_ram_w + display_w + fans_w + peripherals_w + vrm_loss_w;
+        // 2. PSU <-> Motherboard/GPU DC harness (I^2 * R) & motherboard plane distribution loss
+        let dc_before_cable =
+            apu_w + dgpu_w + board_and_ram_w + display_w + fans_w + peripherals_w + vrm_loss_w;
+        let rail_v = match input.supply {
+            SupplyMode::UsbCPd | SupplyMode::BarrelAdapter => 20.0,
+            _ => 12.0,
+        };
+        let current_a = dc_before_cable / rail_v;
+        let ext_harness_loss = if input.supply == SupplyMode::Battery {
+            0.0
+        } else {
+            current_a * current_a * p.dc_harness_ohm
+        };
+        let cable_and_mobo_loss_w = ext_harness_loss + dc_before_cable * 0.008;
+
+        let dc_system_w = dc_before_cable + cable_and_mobo_loss_w;
         let charge_w = input.battery_charge_w.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
 
         let load_frac = ((dc_system_w + charge_w) / p.psu_rated_w.max(30.0)).clamp(0.05, 1.2);
         let psu_efficiency = input.supply.efficiency(load_frac);
 
-        let (wall_w, psu_loss_w) = if input.supply == SupplyMode::Battery {
-            (0.0, 0.0)
+        // 3. PSU AC-DC + quiescent losses, and 4. PSU <-> Wall outlet / strip / UPS losses
+        let (wall_w, psu_loss_w, outlet_and_cord_loss_w) = if input.supply == SupplyMode::Battery {
+            (0.0, 0.0, 0.0)
         } else {
-            let ac = dc_system_w / psu_efficiency + charge_w / (psu_efficiency * 0.96);
-            let loss = (ac - dc_system_w - charge_w).max(0.0);
-            (ac, loss)
+            let psu_ac_in_w = (dc_system_w / psu_efficiency)
+                + (charge_w / (psu_efficiency * 0.96))
+                + p.psu_quiescent_w;
+            let p_loss = (psu_ac_in_w - dc_system_w - charge_w).max(0.0);
+            let o_loss = input.wall_path.outlet_loss_w(psu_ac_in_w);
+            (psu_ac_in_w + o_loss, p_loss, o_loss)
+        };
+
+        let useful_load_w =
+            apu_w + dgpu_w + board_and_ram_w + display_w + fans_w + peripherals_w + charge_w;
+        let end_to_end_efficiency = if wall_w > 0.0 {
+            (useful_load_w / wall_w).clamp(0.0, 1.0)
+        } else {
+            1.0
         };
 
         let confidence = if inferred_apu {
@@ -394,7 +481,9 @@ impl WallPowerTracker {
                 fans_w,
                 peripherals_w,
                 vrm_loss_w,
+                cable_and_mobo_loss_w,
                 psu_loss_w,
+                outlet_and_cord_loss_w,
                 battery_charge_w: charge_w,
                 dc_system_w,
             },
@@ -403,6 +492,7 @@ impl WallPowerTracker {
             avg_wall_w: self.ema_wall_w,
             peak_wall_w: self.peak_wall_w,
             psu_efficiency,
+            end_to_end_efficiency,
             confidence,
             inferred_apu,
         };
@@ -476,8 +566,8 @@ mod tests {
             e1 = tracker.update_with_dt(&input, 60.0);
         }
         assert!(
-            (460.0..=560.0).contains(&e1.wall_w),
-            "expected ~460-560W AC wall draw, got {}",
+            (480.0..=590.0).contains(&e1.wall_w),
+            "expected ~480-590W AC wall draw, got {}",
             e1.wall_w
         );
         assert!((e1.session_wh - e1.wall_w).abs() < 0.5);
@@ -496,6 +586,62 @@ mod tests {
         });
         assert_eq!(est.wall_w, 0.0);
         assert_eq!(est.breakdown.psu_loss_w, 0.0);
+        assert_eq!(est.breakdown.outlet_and_cord_loss_w, 0.0);
         assert!(est.breakdown.dc_system_w > 18.0);
+    }
+
+    #[test]
+    fn mobo_psu_and_wall_outlet_losses_scale_with_load_and_wall_path() {
+        let mut tracker = WallPowerTracker::new(PlatformProfile::desktop_9800x3d_rtx5070ti());
+        let base_input = PowerTelemetryInput {
+            apu_package_w: Some(100.0),
+            dgpu_power_w: Some(250.0),
+            cpu_temp_c: Some(72.0),
+            fan_rpms: vec![1500, 1400],
+            peripherals_w: 10.0,
+            supply: SupplyMode::AtxPsu80PlusGold,
+            wall_path: WallPathMode::DirectOutlet,
+            ..Default::default()
+        };
+
+        let direct = tracker.update_with_dt(&base_input, 1.5);
+        let strip = tracker.update_with_dt(
+            &PowerTelemetryInput {
+                wall_path: WallPathMode::SurgeProtector,
+                ..base_input.clone()
+            },
+            1.5,
+        );
+        let ups = tracker.update_with_dt(
+            &PowerTelemetryInput {
+                wall_path: WallPathMode::LineInteractiveUps,
+                ..base_input
+            },
+            1.5,
+        );
+
+        assert!(strip.breakdown.vrm_loss_w > 15.0);
+        assert!(strip.breakdown.cable_and_mobo_loss_w > 5.0);
+        assert!(strip.breakdown.psu_loss_w > 40.0);
+        assert!(strip.breakdown.outlet_and_cord_loss_w > 1.5);
+
+        assert!(
+            ups.wall_w > strip.wall_w && strip.wall_w > direct.wall_w,
+            "UPS ({}) > Surge ({}) > Direct ({})",
+            ups.wall_w,
+            strip.wall_w,
+            direct.wall_w
+        );
+        assert!(strip.end_to_end_efficiency < strip.psu_efficiency);
+
+        let useful = strip.breakdown.apu_w
+            + strip.breakdown.dgpu_w
+            + strip.breakdown.board_and_ram_w
+            + strip.breakdown.display_w
+            + strip.breakdown.fans_w
+            + strip.breakdown.peripherals_w
+            + strip.breakdown.battery_charge_w;
+        let reconstructed = useful + strip.breakdown.total_delivery_losses_w();
+        assert!((reconstructed - strip.wall_w).abs() < 0.1);
     }
 }

@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::controller::{Controller, UiSignal};
 use crate::modules::{ds_bt_mic, REGISTERED_MODULES};
-use crate::wall_power::{PowerConfidence, SupplyMode};
+use crate::wall_power::{PowerConfidence, SupplyMode, WallPathMode};
 use crate::hardware::controllers::{
     ControllerTransport, MAX_BT_CONTROLLERS, MAX_TOTAL_CONTROLLERS,
 };
@@ -2552,6 +2552,11 @@ impl GHelperApp {
                         &format!("PSU {:.0}%", est.psu_efficiency * 100.0),
                         ROG_CYAN,
                     );
+                    status_pill(
+                        ui,
+                        &format!("E2E {:.0}%", est.end_to_end_efficiency * 100.0),
+                        ROG_CYAN,
+                    );
                     status_pill(ui, &format!("${daily_cost:.2}/day"), ROG_AMBER);
                 });
 
@@ -2573,19 +2578,25 @@ impl GHelperApp {
                             if est.inferred_apu { " (est)" } else { "" }
                         ));
                         ui.caption(&format!("GPU: {:.1} W", est.breakdown.dgpu_w));
+                        ui.caption(&format!("VRM Loss: {:.1} W", est.breakdown.vrm_loss_w));
                     }
                     1 => {
                         ui.caption(&format!("Board+RAM: {:.1} W", est.breakdown.board_and_ram_w));
                         ui.caption(&format!("Fans: {:.1} W", est.breakdown.fans_w));
+                        ui.caption(&format!(
+                            "Mobo/Cable: {:.1} W",
+                            est.breakdown.cable_and_mobo_loss_w
+                        ));
                     }
                     _ => {
                         ui.caption(&format!(
                             "Disp+Periph: {:.1} W",
                             est.breakdown.display_w + est.breakdown.peripherals_w
                         ));
+                        ui.caption(&format!("PSU Loss: {:.1} W", est.breakdown.psu_loss_w));
                         ui.caption(&format!(
-                            "VRM+PSU Loss: {:.1} W",
-                            est.breakdown.vrm_loss_w + est.breakdown.psu_loss_w
+                            "Outlet/Cord: {:.1} W",
+                            est.breakdown.outlet_and_cord_loss_w
                         ));
                     }
                 });
@@ -2634,6 +2645,19 @@ impl GHelperApp {
                             wp_dirty = true;
                         }
                     });
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.caption("Wall Path:");
+                let mut w_idx = WallPathMode::ALL
+                    .iter()
+                    .position(|&w| w == cfg.wall_power.wall_path)
+                    .unwrap_or(1);
+                let w_labels: Vec<&str> = WallPathMode::ALL.iter().map(|w| w.label()).collect();
+                if ComboBox::new(&mut w_idx, &w_labels).width(185.0).show(ui) {
+                    cfg.wall_power.wall_path = WallPathMode::ALL[w_idx];
+                    wp_dirty = true;
                 }
             });
 

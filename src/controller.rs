@@ -1466,6 +1466,7 @@ impl Controller {
             display_hz: disp_hz,
             peripherals_w: wp_cfg.peripherals_w as f32,
             supply: wp_cfg.supply,
+            wall_path: wp_cfg.wall_path,
             ..Default::default()
         };
         let est = self.wall_power.lock().update(&input);
